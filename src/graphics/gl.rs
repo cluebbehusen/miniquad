@@ -23,6 +23,8 @@ pub mod raw_gl {
 
 #[derive(Clone, Copy, Debug)]
 struct Buffer {
+    /// The GL buffer drawing reads: for a stream buffer, the ring entry
+    /// written last.
     gl_buf: GLuint,
     buffer_type: BufferType,
     usage: BufferUsage,
@@ -31,6 +33,76 @@ struct Buffer {
     // used only as a type argument for glDrawElements and can be
     // 1, 2 or 4
     index_type: Option<u32>,
+    stream: Option<StreamRing>,
+}
+
+/// Whether stream buffers rotate through a ring of GL buffers. Apple's
+/// OpenGL ES allocates a new Metal buffer for every update given new
+/// storage, which costs more than the ring's extra binding; desktop drivers
+/// hand out new storage cheaply, and there the ring's rebinding costs more.
+const STREAM_RINGS: bool = cfg!(any(target_os = "ios", target_os = "tvos"));
+/// Frames after which the GPU is taken to be done with a buffer it drew
+/// from. Reusing one sooner can only make the driver wait or copy, never
+/// change what is drawn.
+const FRAMES_IN_FLIGHT: u64 = 3;
+/// Most GL buffers one stream buffer rotates through.
+const STREAM_RING: usize = 8;
+
+/// The GL buffers a stream buffer writes in turn. Writing storage the GPU
+/// may still be reading makes the driver wait for it, and asking for new
+/// storage on every update makes some drivers allocate on every update, so
+/// each update writes the next buffer the GPU has finished with, adding
+/// buffers while every one was written in the last few frames.
+#[derive(Clone, Copy, Debug)]
+struct StreamRing {
+    names: [GLuint; STREAM_RING],
+    /// Bytes of storage each buffer holds.
+    capacity: [usize; STREAM_RING],
+    /// The frame each buffer was last written in, if ever.
+    written: [Option<u64>; STREAM_RING],
+    len: usize,
+    next: usize,
+}
+
+impl StreamRing {
+    fn new(first: GLuint, capacity: usize) -> Self {
+        let mut ring = StreamRing {
+            names: [0; STREAM_RING],
+            capacity: [0; STREAM_RING],
+            written: [None; STREAM_RING],
+            len: 1,
+            next: 0,
+        };
+        ring.names[0] = first;
+        ring.capacity[0] = capacity;
+        ring
+    }
+
+    /// The entry an update in `frame` writes, and whether it needs new
+    /// storage: either a fresh entry, or reusing one too recent when the
+    /// ring is full, where new storage keeps the driver from waiting.
+    fn pick(&mut self, frame: u64) -> (usize, Choice) {
+        let at = self.next % self.len;
+        let busy = self.written[at].is_some_and(|then| frame - then < FRAMES_IN_FLIGHT);
+        let (at, choice) = if !busy {
+            (at, Choice::Reuse)
+        } else if self.len < STREAM_RING {
+            self.len += 1;
+            (self.len - 1, Choice::Add)
+        } else {
+            (at, Choice::Orphan)
+        };
+        self.next = at + 1;
+        self.written[at] = Some(frame);
+        (at, choice)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Choice {
+    Reuse,
+    Add,
+    Orphan,
 }
 
 #[derive(Debug)]
@@ -518,6 +590,8 @@ pub struct GlContext {
     buffers: ResourceManager<Buffer>,
     textures: Textures,
     default_framebuffer: GLuint,
+    /// Frames committed so far, which stream buffers count their reuse by.
+    frame: u64,
     pub(crate) cache: GlCache,
     pub(crate) info: ContextInfo,
 }
@@ -528,7 +602,62 @@ impl Default for GlContext {
     }
 }
 
+/// Points vertex attribute `attr_index` at `attribute` in the buffer bound to
+/// `GL_ARRAY_BUFFER`.
+unsafe fn point_attribute(attr_index: usize, attribute: &VertexAttributeInternal) {
+    match attribute.type_ {
+        GL_INT | GL_UNSIGNED_INT | GL_SHORT | GL_UNSIGNED_SHORT | GL_UNSIGNED_BYTE | GL_BYTE
+            if !attribute.gl_pass_as_float =>
+        {
+            glVertexAttribIPointer(
+                attr_index as GLuint,
+                attribute.size,
+                attribute.type_,
+                attribute.stride,
+                attribute.offset as *mut _,
+            )
+        }
+        _ => glVertexAttribPointer(
+            attr_index as GLuint,
+            attribute.size,
+            attribute.type_,
+            GL_FALSE as u8,
+            attribute.stride,
+            attribute.offset as *mut _,
+        ),
+    }
+}
+
 impl GlContext {
+    /// Moves bindings already applied from a stream buffer's `previous` GL
+    /// buffer onto the one it now writes, so draws made without applying the
+    /// bindings again still read what was written.
+    fn follow_rotation(&mut self, previous: GLuint, buffer: Buffer) {
+        match buffer.buffer_type {
+            BufferType::IndexBuffer => {
+                if self.cache.stored_index_buffer == previous {
+                    self.cache.stored_index_buffer = buffer.gl_buf;
+                }
+            }
+            BufferType::VertexBuffer => {
+                if self.cache.stored_vertex_buffer == previous {
+                    self.cache.stored_vertex_buffer = buffer.gl_buf;
+                }
+                for attr_index in 0..MAX_VERTEX_ATTRIBUTES {
+                    let Some(cached) = &mut self.cache.attributes[attr_index] else {
+                        continue;
+                    };
+                    if cached.gl_vbuf != previous {
+                        continue;
+                    }
+                    cached.gl_vbuf = buffer.gl_buf;
+                    let attribute = cached.attribute;
+                    unsafe { point_attribute(attr_index, &attribute) };
+                }
+            }
+        }
+    }
+
     pub fn new() -> GlContext {
         unsafe {
             let mut default_framebuffer: GLuint = 0;
@@ -548,6 +677,7 @@ impl GlContext {
                 passes: ResourceManager::default(),
                 buffers: ResourceManager::default(),
                 textures: Textures(vec![]),
+                frame: 0,
                 info,
                 cache: GlCache {
                     stored_index_buffer: 0,
@@ -1380,6 +1510,8 @@ impl RenderingBackend for GlContext {
             usage,
             size,
             index_type,
+            stream: (STREAM_RINGS && usage == BufferUsage::Stream)
+                .then(|| StreamRing::new(gl_buf, size)),
         };
 
         BufferId(self.buffers.add(buffer))
@@ -1391,7 +1523,8 @@ impl RenderingBackend for GlContext {
             _ => panic!("buffer_update expects BufferSource::slice"),
         };
         debug_assert!(data.is_slice);
-        let buffer = &self.buffers[buffer.0];
+        let id = buffer.0;
+        let buffer = &self.buffers[id];
 
         if matches!(buffer.buffer_type, BufferType::IndexBuffer) {
             assert!(buffer.index_type.is_some());
@@ -1402,18 +1535,40 @@ impl RenderingBackend for GlContext {
 
         assert!(size <= buffer.size);
 
+        let frame = self.frame;
+        let buffer = &mut self.buffers[id];
+        let previous = buffer.gl_buf;
         let gl_target = gl_buffer_target(&buffer.buffer_type);
+        let new_storage = match &mut buffer.stream {
+            Some(ring) => {
+                let (at, choice) = ring.pick(frame);
+                if choice == Choice::Add {
+                    unsafe { glGenBuffers(1, &mut ring.names[at] as *mut _) };
+                }
+                buffer.gl_buf = ring.names[at];
+                let grow = choice != Choice::Reuse || size > ring.capacity[at];
+                if grow {
+                    ring.capacity[at] = size;
+                }
+                grow
+            }
+            // New storage spares the driver from waiting for the GPU to finish
+            // with contents queued earlier in the frame.
+            None => buffer.usage == BufferUsage::Stream,
+        };
+        let buffer = *buffer;
         self.cache.store_buffer_binding(gl_target);
         self.cache
             .bind_buffer(gl_target, buffer.gl_buf, buffer.index_type);
         unsafe {
-            // New storage spares the driver from waiting for the GPU to finish
-            // with contents queued earlier in the frame.
-            if buffer.usage == BufferUsage::Stream {
+            if new_storage {
                 glBufferData(gl_target, size as _, data.ptr as _, gl_usage(&buffer.usage));
             } else {
                 glBufferSubData(gl_target, 0, size as _, data.ptr as _);
             }
+        }
+        if buffer.gl_buf != previous {
+            self.follow_rotation(previous, buffer);
         }
         self.cache.restore_buffer_binding(gl_target);
     }
@@ -1431,7 +1586,10 @@ impl RenderingBackend for GlContext {
     /// There is no protection against using deleted textures later. However its not an UB in OpenGl and thats why
     /// this function is not marked as unsafe
     fn delete_buffer(&mut self, buffer: BufferId) {
-        unsafe { glDeleteBuffers(1, &self.buffers[buffer.0].gl_buf as *const _) }
+        match &self.buffers[buffer.0].stream {
+            Some(ring) => unsafe { glDeleteBuffers(ring.len as _, ring.names.as_ptr()) },
+            None => unsafe { glDeleteBuffers(1, &self.buffers[buffer.0].gl_buf as *const _) },
+        }
         self.cache.clear_buffer_bindings();
         self.cache.clear_vertex_attributes();
         self.buffers.remove(buffer.0);
@@ -1507,28 +1665,7 @@ impl RenderingBackend for GlContext {
                         .bind_buffer(GL_ARRAY_BUFFER, vb.gl_buf, vb.index_type);
 
                     unsafe {
-                        match attribute.type_ {
-                            GL_INT | GL_UNSIGNED_INT | GL_SHORT | GL_UNSIGNED_SHORT
-                            | GL_UNSIGNED_BYTE | GL_BYTE
-                                if !attribute.gl_pass_as_float =>
-                            {
-                                glVertexAttribIPointer(
-                                    attr_index as GLuint,
-                                    attribute.size,
-                                    attribute.type_,
-                                    attribute.stride,
-                                    attribute.offset as *mut _,
-                                )
-                            }
-                            _ => glVertexAttribPointer(
-                                attr_index as GLuint,
-                                attribute.size,
-                                attribute.type_,
-                                GL_FALSE as u8,
-                                attribute.stride,
-                                attribute.offset as *mut _,
-                            ),
-                        }
+                        point_attribute(attr_index, &attribute);
                         if self.info.features.instancing {
                             glVertexAttribDivisor(attr_index as GLuint, attribute.divisor as u32);
                         }
@@ -1730,6 +1867,7 @@ impl RenderingBackend for GlContext {
     fn commit_frame(&mut self) {
         self.cache.clear_buffer_bindings();
         self.cache.clear_texture_bindings();
+        self.frame += 1;
     }
 
     fn draw(&self, base_element: i32, num_elements: i32, num_instances: i32) {
