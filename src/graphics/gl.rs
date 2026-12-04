@@ -602,7 +602,62 @@ impl Default for GlContext {
     }
 }
 
+/// Points vertex attribute `attr_index` at `attribute` in the buffer bound to
+/// `GL_ARRAY_BUFFER`.
+unsafe fn point_attribute(attr_index: usize, attribute: &VertexAttributeInternal) {
+    match attribute.type_ {
+        GL_INT | GL_UNSIGNED_INT | GL_SHORT | GL_UNSIGNED_SHORT | GL_UNSIGNED_BYTE | GL_BYTE
+            if !attribute.gl_pass_as_float =>
+        {
+            glVertexAttribIPointer(
+                attr_index as GLuint,
+                attribute.size,
+                attribute.type_,
+                attribute.stride,
+                attribute.offset as *mut _,
+            )
+        }
+        _ => glVertexAttribPointer(
+            attr_index as GLuint,
+            attribute.size,
+            attribute.type_,
+            GL_FALSE as u8,
+            attribute.stride,
+            attribute.offset as *mut _,
+        ),
+    }
+}
+
 impl GlContext {
+    /// Moves bindings already applied from a stream buffer's `previous` GL
+    /// buffer onto the one it now writes, so draws made without applying the
+    /// bindings again still read what was written.
+    fn follow_rotation(&mut self, previous: GLuint, buffer: Buffer) {
+        match buffer.buffer_type {
+            BufferType::IndexBuffer => {
+                if self.cache.stored_index_buffer == previous {
+                    self.cache.stored_index_buffer = buffer.gl_buf;
+                }
+            }
+            BufferType::VertexBuffer => {
+                if self.cache.stored_vertex_buffer == previous {
+                    self.cache.stored_vertex_buffer = buffer.gl_buf;
+                }
+                for attr_index in 0..MAX_VERTEX_ATTRIBUTES {
+                    let Some(cached) = &mut self.cache.attributes[attr_index] else {
+                        continue;
+                    };
+                    if cached.gl_vbuf != previous {
+                        continue;
+                    }
+                    cached.gl_vbuf = buffer.gl_buf;
+                    let attribute = cached.attribute;
+                    unsafe { point_attribute(attr_index, &attribute) };
+                }
+            }
+        }
+    }
+
     pub fn new() -> GlContext {
         unsafe {
             let mut default_framebuffer: GLuint = 0;
@@ -1482,6 +1537,7 @@ impl RenderingBackend for GlContext {
 
         let frame = self.frame;
         let buffer = &mut self.buffers[id];
+        let previous = buffer.gl_buf;
         let gl_target = gl_buffer_target(&buffer.buffer_type);
         let new_storage = match &mut buffer.stream {
             Some(ring) => {
@@ -1510,6 +1566,9 @@ impl RenderingBackend for GlContext {
             } else {
                 glBufferSubData(gl_target, 0, size as _, data.ptr as _);
             }
+        }
+        if buffer.gl_buf != previous {
+            self.follow_rotation(previous, buffer);
         }
         self.cache.restore_buffer_binding(gl_target);
     }
@@ -1606,28 +1665,7 @@ impl RenderingBackend for GlContext {
                         .bind_buffer(GL_ARRAY_BUFFER, vb.gl_buf, vb.index_type);
 
                     unsafe {
-                        match attribute.type_ {
-                            GL_INT | GL_UNSIGNED_INT | GL_SHORT | GL_UNSIGNED_SHORT
-                            | GL_UNSIGNED_BYTE | GL_BYTE
-                                if !attribute.gl_pass_as_float =>
-                            {
-                                glVertexAttribIPointer(
-                                    attr_index as GLuint,
-                                    attribute.size,
-                                    attribute.type_,
-                                    attribute.stride,
-                                    attribute.offset as *mut _,
-                                )
-                            }
-                            _ => glVertexAttribPointer(
-                                attr_index as GLuint,
-                                attribute.size,
-                                attribute.type_,
-                                GL_FALSE as u8,
-                                attribute.stride,
-                                attribute.offset as *mut _,
-                            ),
-                        }
+                        point_attribute(attr_index, &attribute);
                         if self.info.features.instancing {
                             glVertexAttribDivisor(attr_index as GLuint, attribute.divisor as u32);
                         }
