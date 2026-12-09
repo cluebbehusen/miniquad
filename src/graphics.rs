@@ -1203,6 +1203,14 @@ pub trait RenderingBackend {
     fn texture_generate_mipmaps(&mut self, texture: TextureId);
     fn texture_resize(&mut self, texture: TextureId, width: u32, height: u32, bytes: Option<&[u8]>);
     fn texture_read_pixels(&mut self, texture: TextureId, bytes: &mut [u8]);
+    /// What the frame has drawn to the screen so far, as RGBA8 rows from the
+    /// bottom row up, the order OpenGL reads the screen in, with its width
+    /// and height. `None` where the backend cannot read its screen back: the
+    /// OpenGL backend, whose callers copy the default framebuffer
+    /// themselves, and a Metal view whose drawable is framebuffer-only.
+    fn screen_read_pixels(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
     fn texture_update_part(
         &mut self,
         texture: TextureId,

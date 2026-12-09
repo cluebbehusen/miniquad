@@ -1022,11 +1022,12 @@ unsafe fn create_metal_view(_: &mut MacosDisplay, sample_count: i32, _: bool) ->
 
     let () = msg_send![view, setDevice: mtl_device_obj];
     let () = msg_send![view, setColorPixelFormat: MTLPixelFormat::BGRA8Unorm];
-    let () = msg_send![
-        view,
-        setDepthStencilPixelFormat: MTLPixelFormat::Depth32Float_Stencil8
-    ];
+    // No depth buffer, as on iOS: every pipeline takes the view's depth
+    // format, and render targets have none, so a depth buffer here would
+    // fail every offscreen pass.
     let () = msg_send![view, setSampleCount: sample_count];
+    // Lets the screen be read back, as `screen_read_pixels` does.
+    let () = msg_send![view, setFramebufferOnly: NO];
     let () = msg_send![view, setPaused: true];
 
     view
@@ -1602,7 +1603,12 @@ where
         }
 
         if !conf.platform.blocking_event_loop || display.update_requested {
-            perform_redraw(&mut display, conf.platform.apple_gfx_api, false);
+            // Metal hands out autoreleased command buffers, encoders and
+            // descriptors every frame, and this loop runs outside any
+            // pool that would drain them.
+            objc::rc::autoreleasepool(|| {
+                perform_redraw(&mut display, conf.platform.apple_gfx_api, false);
+            });
         }
 
     }

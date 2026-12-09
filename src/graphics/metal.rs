@@ -491,14 +491,12 @@ impl RenderingBackend for MetalContext {
             MipmapFilterMode::Linear => MTLSamplerMipFilter::Linear,
         };
 
+        // The stored descriptor keeps the change: `texture_set_mag_filter`
+        // rebuilds the sampler from it.
         texture.sampler = unsafe {
-            let sampler_descriptor = msg_send_![class!(MTLSamplerDescriptor), new];
-            msg_send_![sampler_descriptor, setMinFilter: filter];
-            msg_send_![sampler_descriptor, setMipFilter: mipmap_filter];
-            msg_send_![
-                self.device,
-                newSamplerStateWithDescriptor: sampler_descriptor
-            ]
+            msg_send_![texture.sampler_descriptor, setMinFilter: filter];
+            msg_send_![texture.sampler_descriptor, setMipFilter: mipmap_filter];
+            msg_send_![self.device, newSamplerStateWithDescriptor: texture.sampler_descriptor]
         };
     }
     fn texture_set_mag_filter(&mut self, texture: TextureId, filter: FilterMode) {
@@ -609,6 +607,69 @@ impl RenderingBackend for MetalContext {
             for pixel in bytes[..len].chunks_exact_mut(4) {
                 pixel.swap(0, 2);
             }
+        }
+    }
+    fn screen_read_pixels(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        self.really_end_encoder();
+        unsafe {
+            let framebuffer_only: BOOL = msg_send![self.view, framebufferOnly];
+            if framebuffer_only != NO {
+                return None;
+            }
+            let drawable: ObjcId = msg_send![self.view, currentDrawable];
+            if drawable.is_null() {
+                return None;
+            }
+            let texture: ObjcId = msg_send![drawable, texture];
+            let width: u64 = msg_send![texture, width];
+            let height: u64 = msg_send![texture, height];
+            let raw_format: MTLPixelFormat = msg_send![texture, pixelFormat];
+            let swap_red_blue = match raw_format {
+                MTLPixelFormat::BGRA8Unorm => true,
+                MTLPixelFormat::RGBA8Unorm => false,
+                _ => return None,
+            };
+            let bytes_per_row = width as usize * 4;
+            let len = bytes_per_row * height as usize;
+            // Copied on the frame's command buffer, after everything drawn
+            // to the screen so far, through a buffer the CPU can read.
+            let command_buffer = match self.command_buffer {
+                Some(command_buffer) => command_buffer,
+                None => msg_send![self.command_queue, commandBuffer],
+            };
+            let buffer = msg_send_![self.device, newBufferWithLength: len as u64
+                                    options: MTLResourceOptions::StorageModeShared];
+            let encoder = msg_send_![command_buffer, blitCommandEncoder];
+            msg_send_![encoder, copyFromTexture: texture
+                       sourceSlice: 0u64
+                       sourceLevel: 0u64
+                       sourceOrigin: MTLOrigin { x: 0, y: 0, z: 0 }
+                       sourceSize: MTLSize { width, height, depth: 1 }
+                       toBuffer: buffer
+                       destinationOffset: 0u64
+                       destinationBytesPerRow: bytes_per_row as u64
+                       destinationBytesPerImage: len as u64];
+            msg_send_![encoder, endEncoding];
+            msg_send_![command_buffer, commit];
+            msg_send_![command_buffer, waitUntilCompleted];
+            // `commit_frame` presents with whatever command buffer is
+            // current, so the rest of the frame needs a fresh one.
+            self.command_buffer = Some(msg_send![self.command_queue, commandBuffer]);
+
+            let contents: *const u8 = msg_send![buffer, contents];
+            let rows = std::slice::from_raw_parts(contents, len);
+            // Bottom row first, as OpenGL reads the screen.
+            let mut bytes = Vec::with_capacity(len);
+            for row in rows.chunks_exact(bytes_per_row).rev() {
+                bytes.extend_from_slice(row);
+            }
+            msg_send_![buffer, release];
+            if swap_red_blue {
+                for pixel in bytes.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+            }
+            Some((width as u32, height as u32, bytes))
         }
     }
     fn texture_generate_mipmaps(&mut self, texture: TextureId) {
