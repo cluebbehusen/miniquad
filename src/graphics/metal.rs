@@ -609,7 +609,7 @@ impl RenderingBackend for MetalContext {
             }
         }
     }
-    fn screen_read_pixels(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+    fn screen_read_pixels(&mut self, x: u32, y: u32, width: u32, height: u32) -> Option<Vec<u8>> {
         self.really_end_encoder();
         unsafe {
             let framebuffer_only: BOOL = msg_send![self.view, framebufferOnly];
@@ -621,8 +621,12 @@ impl RenderingBackend for MetalContext {
                 return None;
             }
             let texture: ObjcId = msg_send![drawable, texture];
-            let width: u64 = msg_send![texture, width];
-            let height: u64 = msg_send![texture, height];
+            let screen_width: u64 = msg_send![texture, width];
+            let screen_height: u64 = msg_send![texture, height];
+            let (x, y, width, height) = (x as u64, y as u64, width as u64, height as u64);
+            if width == 0 || height == 0 || x + width > screen_width || y + height > screen_height {
+                return None;
+            }
             let raw_format: MTLPixelFormat = msg_send![texture, pixelFormat];
             let swap_red_blue = match raw_format {
                 MTLPixelFormat::BGRA8Unorm => true,
@@ -640,10 +644,11 @@ impl RenderingBackend for MetalContext {
             let buffer = msg_send_![self.device, newBufferWithLength: len as u64
                                     options: MTLResourceOptions::StorageModeShared];
             let encoder = msg_send_![command_buffer, blitCommandEncoder];
+            // Metal counts rows from the top.
             msg_send_![encoder, copyFromTexture: texture
                        sourceSlice: 0u64
                        sourceLevel: 0u64
-                       sourceOrigin: MTLOrigin { x: 0, y: 0, z: 0 }
+                       sourceOrigin: MTLOrigin { x, y: screen_height - y - height, z: 0 }
                        sourceSize: MTLSize { width, height, depth: 1 }
                        toBuffer: buffer
                        destinationOffset: 0u64
@@ -658,7 +663,6 @@ impl RenderingBackend for MetalContext {
 
             let contents: *const u8 = msg_send![buffer, contents];
             let rows = std::slice::from_raw_parts(contents, len);
-            // Bottom row first, as OpenGL reads the screen.
             let mut bytes = Vec::with_capacity(len);
             for row in rows.chunks_exact(bytes_per_row).rev() {
                 bytes.extend_from_slice(row);
@@ -669,7 +673,7 @@ impl RenderingBackend for MetalContext {
                     pixel.swap(0, 2);
                 }
             }
-            Some((width as u32, height as u32, bytes))
+            Some(bytes)
         }
     }
     fn texture_generate_mipmaps(&mut self, texture: TextureId) {
