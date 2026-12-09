@@ -709,8 +709,8 @@ impl RenderingBackend for MetalContext {
             Some(bytes)
         }
     }
-    fn texture_generate_mipmaps(&mut self, texture: TextureId) {
-        let texture = self.textures.get(texture);
+    fn texture_generate_mipmaps(&mut self, id: TextureId) {
+        let texture = self.textures.get(id);
         // Catch the bug at the call site instead of letting Metal
         // assert on `mipmapLevelCount > 1` deep inside the blit
         // encoder. Set `TextureParams::allocate_mipmaps = true` at
@@ -732,6 +732,7 @@ impl RenderingBackend for MetalContext {
             msg_send_![encoder, generateMipmapsForTexture: texture.texture];
             msg_send_![encoder, endEncoding];
         }
+        self.textures.get_mut(id).bound = self.frame;
     }
     fn texture_params(&self, texture: TextureId) -> TextureParams {
         let texture = self.textures.get(texture);
