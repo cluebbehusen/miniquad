@@ -230,6 +230,13 @@ pub struct Buffer {
     value: usize,
 }
 
+/// How a pass starts its color attachment.
+#[derive(Clone, Copy)]
+enum Load {
+    Keep,
+    Clear(Option<(f32, f32, f32, f32)>),
+}
+
 /// One frame's memory for copying texture updates to the GPU, reused once
 /// that frame has finished.
 struct Staging {
@@ -310,6 +317,10 @@ pub struct MetalContext {
     // / `end_render_pass`.
     current_pass_target: Option<Option<RenderPass>>,
     pending_end_encoder: bool,
+    /// A begun pass with nothing encoded in it yet. Its encoder opens on
+    /// first use, so a clear that the next begin on the same target
+    /// replaces or continues never becomes a pass of its own.
+    unopened: Option<(Option<RenderPass>, Load)>,
     view: ObjcId,
     device: ObjcId,
     /// The frame being encoded, counted from 1.
@@ -416,6 +427,7 @@ impl MetalContext {
                 current_pass_height: 0,
                 current_pass_target: None,
                 pending_end_encoder: false,
+                unopened: None,
                 view,
                 device,
                 buffers: vec![],
@@ -502,10 +514,120 @@ impl MetalContext {
         }
     }
 
+    /// Opens a render encoder for `pass` on the frame's command buffer.
+    fn encode_pass(&mut self, pass: Option<RenderPass>, load: Load) {
+        unsafe {
+            if self.command_buffer.is_none() {
+                self.command_buffer = Some(msg_send![self.command_queue, commandBuffer]);
+            }
+
+            let (descriptor, width_px, height_px) = match pass {
+                None => {
+                    // Read dimensions from the actual pass attachment
+                    // texture, not `screen_size()`. MTKView's
+                    // `drawableSize` and our cached screen size can
+                    // both transition to the new size one frame before
+                    // `currentDrawable`'s texture is recreated; reading
+                    // the attachment directly avoids the gap.
+                    let descriptor: ObjcId =
+                        msg_send_![self.view, currentRenderPassDescriptor];
+                    let color_attachments: ObjcId = msg_send_![descriptor, colorAttachments];
+                    let attachment: ObjcId =
+                        msg_send_![color_attachments, objectAtIndexedSubscript: 0];
+                    let texture: ObjcId = msg_send_![attachment, texture];
+                    let width: u64 = msg_send![texture, width];
+                    let height: u64 = msg_send![texture, height];
+                    (descriptor, width as u32, height as u32)
+                }
+                Some(pass) => {
+                    let pass = &self.passes[pass.0];
+                    // new_render_pass will panic with both color and depth components none
+                    // so unwrap is safe here
+                    let texture = pass
+                        .texture
+                        .first()
+                        .copied()
+                        //.or(pass.depth_texture)
+                        .unwrap();
+
+                    (
+                        pass.render_pass_desc,
+                        self.textures.get(texture).params.width,
+                        self.textures.get(texture).params.height,
+                    )
+                }
+            };
+            assert!(!descriptor.is_null());
+            self.current_pass_width = width_px;
+            self.current_pass_height = height_px;
+
+            let color_attachments = msg_send_![descriptor, colorAttachments];
+            let color_attachment = msg_send_![color_attachments, objectAtIndexedSubscript: 0];
+
+            // If the attachment has a resolve texture, use
+            // `StoreAndMultisampleResolve` (not just
+            // `MultisampleResolve`) so the multisample texture
+            // survives target-switch boundaries within a frame —
+            // a later `Load` on the same target would otherwise
+            // read discarded memory.
+            let resolve_texture: ObjcId = msg_send![color_attachment, resolveTexture];
+            let store_action = if resolve_texture.is_null() {
+                MTLStoreAction::Store
+            } else {
+                MTLStoreAction::StoreAndMultisampleResolve
+            };
+            msg_send_![color_attachment, setStoreAction: store_action];
+
+            match load {
+                Load::Clear(color) => {
+                    msg_send_![color_attachment, setLoadAction: MTLLoadAction::Clear];
+
+                    if let Some(color) = color {
+                        msg_send_![color_attachment, setClearColor:MTLClearColor::new(color.0 as _, color.1 as _, color.2 as _, color.3 as _)];
+                    }
+                }
+                Load::Keep => {
+                    msg_send_![color_attachment, setLoadAction: MTLLoadAction::Load];
+                }
+            }
+
+            let render_encoder = msg_send_![
+                self.command_buffer.unwrap(),
+                renderCommandEncoderWithDescriptor: descriptor
+            ];
+
+            // render_encoder.set_viewport(MTLViewport {
+            //     originX: 0.0,
+            //     originY: 0.0,
+            //     width: w,
+            //     height: h,
+            //     znear: 0.0,
+            //     zfar: 1.0,
+            // });
+            // render_encoder.set_scissor_rect(MTLScissorRect {
+            //     x: 0,
+            //     y: 0,
+            //     width: w as u64,
+            //     height: h as u64,
+            // });
+
+            self.render_encoder = Some(render_encoder);
+        }
+    }
+
+    /// Opens the encoder of a pass begun with nothing encoded yet.
+    fn open_encoder(&mut self) {
+        if let Some((pass, load)) = self.unopened.take() {
+            self.encode_pass(pass, load);
+        }
+    }
+
     /// Actually call `endEncoding` and clear deferred-end state.
     /// `end_render_pass` defers this so consecutive same-target
     /// begin/end pairs can collapse into one Metal pass.
     fn really_end_encoder(&mut self) {
+        // A pass that only cleared still has to clear.
+        self.open_encoder();
         if let Some(render_encoder) = self.render_encoder.take() {
             unsafe { msg_send_!(render_encoder, endEncoding) };
         }
@@ -546,6 +668,7 @@ impl RenderingBackend for MetalContext {
     }
     fn apply_viewport(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {}
     fn apply_scissor_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.open_encoder();
         assert!(self.render_encoder.is_some());
 
         // Flip against the active pass height, not the screen —
@@ -1222,7 +1345,8 @@ impl RenderingBackend for MetalContext {
         };
         let bytes_per_row = (width * 4) as u64;
         let storage_mode: u64 = unsafe { msg_send![raw_texture, storageMode] };
-        let mid_pass = self.render_encoder.is_some() && !self.pending_end_encoder;
+        let mid_pass =
+            (self.render_encoder.is_some() || self.unopened.is_some()) && !self.pending_end_encoder;
         let in_use = bound > self.completed_frame;
         // Writing from the CPU would change what draws this frame, or a frame
         // the GPU may still be running, have already sampled. Copying on the
@@ -1465,6 +1589,7 @@ impl RenderingBackend for MetalContext {
     }
 
     fn apply_pipeline(&mut self, pipeline: &Pipeline) {
+        self.open_encoder();
         assert!(
             self.render_encoder.is_some(),
             "apply_pipeline before begin_pass"
@@ -1488,6 +1613,7 @@ impl RenderingBackend for MetalContext {
         index_buffer: BufferId,
         textures: &[TextureId],
     ) {
+        self.open_encoder();
         assert!(
             self.render_encoder.is_some(),
             "apply_bindings before begin_pass"
@@ -1531,6 +1657,7 @@ impl RenderingBackend for MetalContext {
             self.current_pipeline.is_some(),
             "apply_uniforms before apply_pipeline"
         );
+        self.open_encoder();
         assert!(
             self.render_encoder.is_some(),
             "apply_uniforms before begin_pass"
@@ -1571,126 +1698,45 @@ impl RenderingBackend for MetalContext {
     }
 
     fn begin_pass(&mut self, pass: Option<RenderPass>, action: PassAction) {
-        unsafe {
-            // Reuse the deferred encoder if this begin continues the
-            // same target with a load-style action — collapses the
-            // per-draw-call begin/end pattern (e.g. macroquad's) into
-            // one Metal pass, avoiding a store + (for MSAA) resolve
-            // per draw on tile-based GPUs.
-            if self.pending_end_encoder
-                && self.current_pass_target == Some(pass)
-                && matches!(action, PassAction::Nothing)
-            {
+        let load = match action {
+            PassAction::Clear { color, .. } => Load::Clear(color),
+            PassAction::Nothing => Load::Keep,
+        };
+        // An ended pass with nothing encoded on the same target merges
+        // with this one: a later clear replaces its load, and keeping
+        // the contents keeps its clear.
+        if self.pending_end_encoder && self.current_pass_target == Some(pass) {
+            if let Some((_, pending)) = self.unopened.as_mut() {
+                if let Load::Clear(_) = load {
+                    *pending = load;
+                }
                 self.pending_end_encoder = false;
                 return;
             }
-            if self.pending_end_encoder {
-                self.really_end_encoder();
-            }
-
-            if self.command_buffer.is_none() {
-                self.command_buffer = Some(msg_send![self.command_queue, commandBuffer]);
-            }
-
-            let (descriptor, width_px, height_px) = match pass {
-                None => {
-                    // Read dimensions from the actual pass attachment
-                    // texture, not `screen_size()`. MTKView's
-                    // `drawableSize` and our cached screen size can
-                    // both transition to the new size one frame before
-                    // `currentDrawable`'s texture is recreated; reading
-                    // the attachment directly avoids the gap.
-                    let descriptor: ObjcId =
-                        msg_send_![self.view, currentRenderPassDescriptor];
-                    let color_attachments: ObjcId = msg_send_![descriptor, colorAttachments];
-                    let attachment: ObjcId =
-                        msg_send_![color_attachments, objectAtIndexedSubscript: 0];
-                    let texture: ObjcId = msg_send_![attachment, texture];
-                    let width: u64 = msg_send![texture, width];
-                    let height: u64 = msg_send![texture, height];
-                    (descriptor, width as u32, height as u32)
-                }
-                Some(pass) => {
-                    let pass = &self.passes[pass.0];
-                    // new_render_pass will panic with both color and depth components none
-                    // so unwrap is safe here
-                    let texture = pass
-                        .texture
-                        .first()
-                        .copied()
-                        //.or(pass.depth_texture)
-                        .unwrap();
-
-                    (
-                        pass.render_pass_desc,
-                        self.textures.get(texture).params.width,
-                        self.textures.get(texture).params.height,
-                    )
-                }
-            };
-            assert!(!descriptor.is_null());
-            self.current_pass_width = width_px;
-            self.current_pass_height = height_px;
-
-            let color_attachments = msg_send_![descriptor, colorAttachments];
-            let color_attachment = msg_send_![color_attachments, objectAtIndexedSubscript: 0];
-
-            // If the attachment has a resolve texture, use
-            // `StoreAndMultisampleResolve` (not just
-            // `MultisampleResolve`) so the multisample texture
-            // survives target-switch boundaries within a frame —
-            // a later `Load` on the same target would otherwise
-            // read discarded memory.
-            let resolve_texture: ObjcId = msg_send![color_attachment, resolveTexture];
-            let store_action = if resolve_texture.is_null() {
-                MTLStoreAction::Store
-            } else {
-                MTLStoreAction::StoreAndMultisampleResolve
-            };
-            msg_send_![color_attachment, setStoreAction: store_action];
-
-            match action {
-                PassAction::Clear { color, .. } => {
-                    msg_send_![color_attachment, setLoadAction: MTLLoadAction::Clear];
-
-                    if let Some(color) = color {
-                        msg_send_![color_attachment, setClearColor:MTLClearColor::new(color.0 as _, color.1 as _, color.2 as _, color.3 as _)];
-                    }
-                }
-                PassAction::Nothing => {
-                    msg_send_![color_attachment, setLoadAction: MTLLoadAction::Load];
-                }
-            }
-
-            let render_encoder = msg_send_![
-                self.command_buffer.unwrap(),
-                renderCommandEncoderWithDescriptor: descriptor
-            ];
-
-            // render_encoder.set_viewport(MTLViewport {
-            //     originX: 0.0,
-            //     originY: 0.0,
-            //     width: w,
-            //     height: h,
-            //     znear: 0.0,
-            //     zfar: 1.0,
-            // });
-            // render_encoder.set_scissor_rect(MTLScissorRect {
-            //     x: 0,
-            //     y: 0,
-            //     width: w as u64,
-            //     height: h as u64,
-            // });
-
-            self.render_encoder = Some(render_encoder);
-            self.current_pass_target = Some(pass);
-            self.pending_end_encoder = false;
         }
+        // Reuse the deferred encoder if this begin continues the
+        // same target with a load-style action — collapses the
+        // per-draw-call begin/end pattern (e.g. macroquad's) into
+        // one Metal pass, avoiding a store + (for MSAA) resolve
+        // per draw on tile-based GPUs.
+        if self.pending_end_encoder
+            && self.current_pass_target == Some(pass)
+            && matches!(load, Load::Keep)
+        {
+            self.pending_end_encoder = false;
+            return;
+        }
+        if self.pending_end_encoder {
+            self.really_end_encoder();
+        }
+        self.unopened = Some((pass, load));
+        self.current_pass_target = Some(pass);
+        self.pending_end_encoder = false;
     }
 
     fn end_render_pass(&mut self) {
         assert!(
-            self.render_encoder.is_some(),
+            self.render_encoder.is_some() || self.unopened.is_some(),
             "end_render_pass unpaired with begin_render_pass!"
         );
 
@@ -1700,7 +1746,6 @@ impl RenderingBackend for MetalContext {
         self.pending_end_encoder = true;
         self.index_buffer = None;
     }
-
     fn draw(&self, base_element: i32, num_elements: i32, num_instances: i32) {
         assert!(self.render_encoder.is_some(), "draw before begin_pass!");
         let render_encoder = self.render_encoder.unwrap();
@@ -1730,8 +1775,8 @@ impl RenderingBackend for MetalContext {
 
     fn commit_frame(&mut self) {
         // Flush the deferred `endEncoding` from the last
-        // `end_render_pass`.
-        if self.pending_end_encoder {
+        // `end_render_pass`, and encode a pass that only cleared.
+        if self.pending_end_encoder || self.unopened.is_some() {
             self.really_end_encoder();
         }
         unsafe {
