@@ -257,7 +257,8 @@ struct Texture {
     sampler: ObjcId,
     sampler_descriptor: ObjcId,
     params: TextureParams,
-    /// The frame that last bound the texture; 0 for never.
+    /// The last frame whose GPU work reads or writes the texture; 0 for
+    /// never.
     bound: u64,
 }
 struct Textures(Vec<Texture>);
@@ -416,6 +417,23 @@ impl MetalContext {
                 in_flight: std::collections::VecDeque::new(),
                 current_ub_offset: 0,
             }
+        }
+    }
+
+    /// Waits for the oldest committed frame the GPU may still be running.
+    fn wait_for_oldest_frame(&mut self) {
+        if let Some((frame, command_buffer)) = self.in_flight.pop_front() {
+            unsafe {
+                msg_send_![command_buffer, waitUntilCompleted];
+                msg_send_![command_buffer, release];
+            }
+            self.completed_frame = frame;
+        }
+    }
+
+    fn wait_for_frames_in_flight(&mut self) {
+        while !self.in_flight.is_empty() {
+            self.wait_for_oldest_frame();
         }
     }
 
@@ -1139,10 +1157,11 @@ impl RenderingBackend for MetalContext {
         let bytes_per_row = (width * 4) as u64;
         let storage_mode: u64 = unsafe { msg_send![raw_texture, storageMode] };
         let mid_pass = self.render_encoder.is_some() && !self.pending_end_encoder;
+        let in_use = bound > self.completed_frame;
         // Writing from the CPU would change what draws this frame, or a frame
         // the GPU may still be running, have already sampled. Copying on the
         // GPU orders the write after them.
-        if (bound > self.completed_frame || storage_mode == MTL_STORAGE_MODE_PRIVATE) && !mid_pass {
+        if (in_use || storage_mode == MTL_STORAGE_MODE_PRIVATE) && !mid_pass {
             self.really_end_encoder();
             unsafe {
                 if self.command_buffer.is_none() {
@@ -1168,7 +1187,14 @@ impl RenderingBackend for MetalContext {
                 // The command buffer keeps the staging buffer until it runs.
                 msg_send_![staging, release];
             }
+            // Later updates stay ordered after this copy until it has run.
+            self.textures.get_mut(texture).bound = self.frame;
             return;
+        }
+        // A copy can't start inside a render pass, so let earlier frames
+        // finish before writing from the CPU.
+        if in_use {
+            self.wait_for_frames_in_flight();
         }
         unsafe {
             msg_send_![raw_texture, replaceRegion:region
@@ -1655,10 +1681,7 @@ impl RenderingBackend for MetalContext {
             // The next frame reuses the oldest frame's uniform buffer, so
             // that frame has to be finished first.
             while self.in_flight.len() >= self.frames_in_flight {
-                let (frame, command_buffer) = self.in_flight.pop_front().unwrap();
-                msg_send_![command_buffer, waitUntilCompleted];
-                msg_send_![command_buffer, release];
-                self.completed_frame = frame;
+                self.wait_for_oldest_frame();
             }
         }
         self.frame += 1;
