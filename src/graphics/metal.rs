@@ -10,6 +10,10 @@ use super::*;
 // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
 const MAX_UNIFORM_BUFFER_SIZE: u64 = 4 * 1024 * 1024;
 const MAX_FRAMES_IN_FLIGHT: usize = 3;
+/// Larger texture updates get a buffer of their own instead of growing a
+/// frame's staging buffer for good.
+const MAX_STAGED_UPLOAD: u64 = 8 << 20;
+const STAGING_ALIGN: u64 = 256;
 const MTL_STORAGE_MODE_PRIVATE: u64 = 2;
 // iOS simulator on Apple Silicon Macs (`target_abi = "sim"`) runs
 // iOS arm64 code but issues Metal commands against the host Mac's
@@ -226,6 +230,15 @@ pub struct Buffer {
     value: usize,
 }
 
+/// One frame's memory for copying texture updates to the GPU, reused once
+/// that frame has finished.
+struct Staging {
+    buffer: ObjcId,
+    size: u64,
+    offset: u64,
+    frame: u64,
+}
+
 #[derive(Debug)]
 struct ShaderInternal {
     vertex_function: ObjcId,
@@ -310,6 +323,8 @@ pub struct MetalContext {
     /// One per frame in flight, so a frame never rewrites uniforms an
     /// earlier frame's draws still read.
     uniform_buffers: Vec<ObjcId>,
+    /// One per frame in flight, like `uniform_buffers`.
+    staging: Vec<Staging>,
     // cached index_buffer from apply_bindings
     index_buffer: Option<ObjcId>,
     // cached pipeline from apply_pipeline
@@ -411,12 +426,62 @@ impl MetalContext {
                 index_buffer: None,
                 current_pipeline: None,
                 uniform_buffers,
+                staging: (0..frames_in_flight)
+                    .map(|_| Staging {
+                        buffer: nil,
+                        size: 0,
+                        offset: 0,
+                        frame: 0,
+                    })
+                    .collect(),
                 frame: 1,
                 completed_frame: 0,
                 frames_in_flight,
                 in_flight: std::collections::VecDeque::new(),
                 current_ub_offset: 0,
             }
+        }
+    }
+
+    /// Copies `bytes` into memory the GPU can copy from until this frame
+    /// finishes: the buffer, the offset, and whether the caller must
+    /// release the buffer once it has encoded the copy.
+    fn stage(&mut self, bytes: &[u8]) -> (ObjcId, u64, bool) {
+        let length = bytes.len() as u64;
+        unsafe {
+            if length > MAX_STAGED_UPLOAD {
+                let buffer: ObjcId = msg_send![self.device,
+                                               newBufferWithBytes: bytes.as_ptr()
+                                               length: length
+                                               options: MTLResourceOptions::StorageModeShared];
+                return (buffer, 0, true);
+            }
+            let frame = self.frame;
+            let slot = &mut self.staging[frame as usize % self.frames_in_flight];
+            if slot.frame != frame {
+                slot.frame = frame;
+                slot.offset = 0;
+            }
+            let mut offset = slot.offset.div_ceil(STAGING_ALIGN) * STAGING_ALIGN;
+            if slot.buffer.is_null() || offset + length > slot.size {
+                if !slot.buffer.is_null() {
+                    // Command buffers keep it while their copies need it.
+                    msg_send_![slot.buffer, release];
+                }
+                slot.size = (slot.size * 2).max(length.next_power_of_two()).max(1 << 20);
+                slot.buffer = msg_send![self.device,
+                                        newBufferWithLength: slot.size
+                                        options: MTLResourceOptions::StorageModeShared];
+                offset = 0;
+            }
+            let contents: *mut u8 = msg_send![slot.buffer, contents];
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                contents.add(offset as usize),
+                bytes.len(),
+            );
+            slot.offset = offset + length;
+            (slot.buffer, offset, false)
         }
     }
 
@@ -1164,19 +1229,16 @@ impl RenderingBackend for MetalContext {
         // GPU orders the write after them.
         if (in_use || storage_mode == MTL_STORAGE_MODE_PRIVATE) && !mid_pass {
             self.really_end_encoder();
+            let length = bytes_per_row * height as u64;
+            let (staging, offset, owned) = self.stage(&bytes[..length as usize]);
             unsafe {
                 if self.command_buffer.is_none() {
                     self.command_buffer = Some(msg_send![self.command_queue, commandBuffer]);
                 }
                 let command_buffer = self.command_buffer.unwrap();
-                let length = bytes_per_row * height as u64;
-                let staging: ObjcId = msg_send![self.device,
-                                                newBufferWithBytes: bytes.as_ptr()
-                                                length: length
-                                                options: MTLResourceOptions::StorageModeShared];
                 let encoder = msg_send_![command_buffer, blitCommandEncoder];
                 msg_send_![encoder, copyFromBuffer: staging
-                           sourceOffset: 0u64
+                           sourceOffset: offset
                            sourceBytesPerRow: bytes_per_row
                            sourceBytesPerImage: length
                            sourceSize: region.size
@@ -1185,8 +1247,10 @@ impl RenderingBackend for MetalContext {
                            destinationLevel: 0u64
                            destinationOrigin: region.origin];
                 msg_send_![encoder, endEncoding];
-                // The command buffer keeps the staging buffer until it runs.
-                msg_send_![staging, release];
+                if owned {
+                    // The command buffer keeps it until the copy runs.
+                    msg_send_![staging, release];
+                }
             }
             // Later updates stay ordered after this copy until it has run.
             self.textures.get_mut(texture).bound = self.frame;
