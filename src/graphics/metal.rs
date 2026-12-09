@@ -831,7 +831,6 @@ impl RenderingBackend for MetalContext {
         }
     }
     fn screen_read_pixels(&mut self, x: u32, y: u32, width: u32, height: u32) -> Option<Vec<u8>> {
-        self.really_end_encoder();
         unsafe {
             let framebuffer_only: BOOL = msg_send![self.view, framebufferOnly];
             if framebuffer_only != NO {
@@ -854,6 +853,8 @@ impl RenderingBackend for MetalContext {
                 MTLPixelFormat::RGBA8Unorm => false,
                 _ => return None,
             };
+            // Only a readback that will happen ends the pass in progress.
+            self.really_end_encoder();
             let bytes_per_row = width as usize * 4;
             let len = bytes_per_row * height as usize;
             // Copied on the frame's command buffer, after everything drawn
