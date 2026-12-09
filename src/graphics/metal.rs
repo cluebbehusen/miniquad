@@ -9,7 +9,12 @@ use super::*;
 
 // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
 const MAX_UNIFORM_BUFFER_SIZE: u64 = 4 * 1024 * 1024;
-const NUM_INFLIGHT_FRAMES: usize = 3;
+const MAX_FRAMES_IN_FLIGHT: usize = 3;
+/// Larger texture updates get a buffer of their own instead of growing a
+/// frame's staging buffer for good.
+const MAX_STAGED_UPLOAD: u64 = 8 << 20;
+const STAGING_ALIGN: u64 = 256;
+const MTL_STORAGE_MODE_PRIVATE: u64 = 2;
 // iOS simulator on Apple Silicon Macs (`target_abi = "sim"`) runs
 // iOS arm64 code but issues Metal commands against the host Mac's
 // GPU — which validates with the 256-byte rule, not iOS arm64's
@@ -207,22 +212,38 @@ fn roundup_ub_buffer(current_buffer: u64) -> u64 {
     ((current_buffer) + ((UNIFORM_BUFFER_ALIGN) - 1)) & !((UNIFORM_BUFFER_ALIGN) - 1)
 }
 
-// Per-buffer rotation pool for the within-frame update-draw-update-draw
-// pattern. Metal's `update` doesn't synchronously claim ownership, so
-// each within-frame update needs its own backing `MTLBuffer` to keep
-// the previous update's data alive until the draw consumes it. `raw`
-// grows on demand, so memory tracks actual per-frame usage rather
-// than a fixed worst-case ceiling.
+// Per-buffer rotation pool. Metal's `update` doesn't synchronously
+// claim ownership, so an update can't rewrite storage that a draw of this
+// frame, or of a frame the GPU may still be running, has bound. `raw`
+// grows on demand, so memory tracks actual usage rather than a fixed
+// worst-case ceiling.
 #[derive(Clone, Debug)]
 pub struct Buffer {
     raw: Vec<ObjcId>,
+    /// The frame that last bound each of `raw`; 0 for never.
+    bound: Vec<u64>,
     //buffer_type: BufferType,
     size: usize,
     /// Cached `MTLResourceOptions` for grow-on-demand allocations.
     options: u64,
     //index_type: Option<IndexType>,
     value: usize,
-    next_value: usize,
+}
+
+/// How a pass starts its color attachment.
+#[derive(Clone, Copy)]
+enum Load {
+    Keep,
+    Clear(Option<(f32, f32, f32, f32)>),
+}
+
+/// One frame's memory for copying texture updates to the GPU, reused once
+/// that frame has finished.
+struct Staging {
+    buffer: ObjcId,
+    size: u64,
+    offset: u64,
+    frame: u64,
 }
 
 #[derive(Debug)]
@@ -256,6 +277,9 @@ struct Texture {
     sampler: ObjcId,
     sampler_descriptor: ObjcId,
     params: TextureParams,
+    /// The last frame whose GPU work reads or writes the texture; 0 for
+    /// never.
+    bound: u64,
 }
 struct Textures(Vec<Texture>);
 
@@ -293,10 +317,25 @@ pub struct MetalContext {
     // / `end_render_pass`.
     current_pass_target: Option<Option<RenderPass>>,
     pending_end_encoder: bool,
+    /// A begun pass with nothing encoded in it yet. Its encoder opens on
+    /// first use, so a clear that the next begin on the same target
+    /// replaces or continues never becomes a pass of its own.
+    unopened: Option<(Option<RenderPass>, Load)>,
     view: ObjcId,
     device: ObjcId,
-    current_frame_index: usize,
-    uniform_buffers: [ObjcId; 3],
+    /// The frame being encoded, counted from 1.
+    frame: u64,
+    /// Every frame up to this one has finished on the GPU.
+    completed_frame: u64,
+    frames_in_flight: usize,
+    /// Committed frames the GPU may still be running, oldest first, each
+    /// with its retained command buffer.
+    in_flight: std::collections::VecDeque<(u64, ObjcId)>,
+    /// One per frame in flight, so a frame never rewrites uniforms an
+    /// earlier frame's draws still read.
+    uniform_buffers: Vec<ObjcId>,
+    /// One per frame in flight, like `uniform_buffers`.
+    staging: Vec<Staging>,
     // cached index_buffer from apply_bindings
     index_buffer: Option<ObjcId>,
     // cached pipeline from apply_pipeline
@@ -371,14 +410,14 @@ impl MetalContext {
             #[cfg(any(target_os = "ios", target_os = "tvos"))]
             let options = { MTLResourceOptions::CPUCacheModeWriteCombined };
 
-            let uniform_buffers = [
-                msg_send![device, newBufferWithLength:MAX_UNIFORM_BUFFER_SIZE
-                          options:options],
-                msg_send![device, newBufferWithLength:MAX_UNIFORM_BUFFER_SIZE
-                          options:options],
-                msg_send![device, newBufferWithLength:MAX_UNIFORM_BUFFER_SIZE
-                          options:options],
-            ];
+            let frames_in_flight =
+                crate::window::metal_frames_in_flight().clamp(1, MAX_FRAMES_IN_FLIGHT);
+            let uniform_buffers = (0..frames_in_flight)
+                .map(|_| {
+                    msg_send![device, newBufferWithLength:MAX_UNIFORM_BUFFER_SIZE
+                              options:options]
+                })
+                .collect();
 
             MetalContext {
                 command_queue,
@@ -388,6 +427,7 @@ impl MetalContext {
                 current_pass_height: 0,
                 current_pass_target: None,
                 pending_end_encoder: false,
+                unopened: None,
                 view,
                 device,
                 buffers: vec![],
@@ -398,9 +438,187 @@ impl MetalContext {
                 index_buffer: None,
                 current_pipeline: None,
                 uniform_buffers,
-                current_frame_index: 1,
+                staging: (0..frames_in_flight)
+                    .map(|_| Staging {
+                        buffer: nil,
+                        size: 0,
+                        offset: 0,
+                        frame: 0,
+                    })
+                    .collect(),
+                frame: 1,
+                completed_frame: 0,
+                frames_in_flight,
+                in_flight: std::collections::VecDeque::new(),
                 current_ub_offset: 0,
             }
+        }
+    }
+
+    /// Copies `bytes` into memory the GPU can copy from until this frame
+    /// finishes: the buffer, the offset, and whether the caller must
+    /// release the buffer once it has encoded the copy.
+    fn stage(&mut self, bytes: &[u8]) -> (ObjcId, u64, bool) {
+        let length = bytes.len() as u64;
+        unsafe {
+            if length > MAX_STAGED_UPLOAD {
+                let buffer: ObjcId = msg_send![self.device,
+                                               newBufferWithBytes: bytes.as_ptr()
+                                               length: length
+                                               options: MTLResourceOptions::StorageModeShared];
+                return (buffer, 0, true);
+            }
+            let frame = self.frame;
+            let slot = &mut self.staging[frame as usize % self.frames_in_flight];
+            if slot.frame != frame {
+                slot.frame = frame;
+                slot.offset = 0;
+            }
+            let mut offset = slot.offset.div_ceil(STAGING_ALIGN) * STAGING_ALIGN;
+            if slot.buffer.is_null() || offset + length > slot.size {
+                if !slot.buffer.is_null() {
+                    // Command buffers keep it while their copies need it.
+                    msg_send_![slot.buffer, release];
+                }
+                slot.size = (slot.size * 2).max(length.next_power_of_two()).max(1 << 20);
+                slot.buffer = msg_send![self.device,
+                                        newBufferWithLength: slot.size
+                                        options: MTLResourceOptions::StorageModeShared];
+                offset = 0;
+            }
+            let contents: *mut u8 = msg_send![slot.buffer, contents];
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                contents.add(offset as usize),
+                bytes.len(),
+            );
+            slot.offset = offset + length;
+            (slot.buffer, offset, false)
+        }
+    }
+
+    /// Waits for the oldest committed frame the GPU may still be running.
+    fn wait_for_oldest_frame(&mut self) {
+        if let Some((frame, command_buffer)) = self.in_flight.pop_front() {
+            unsafe {
+                msg_send_![command_buffer, waitUntilCompleted];
+                msg_send_![command_buffer, release];
+            }
+            self.completed_frame = frame;
+        }
+    }
+
+    fn wait_for_frames_in_flight(&mut self) {
+        while !self.in_flight.is_empty() {
+            self.wait_for_oldest_frame();
+        }
+    }
+
+    /// Opens a render encoder for `pass` on the frame's command buffer.
+    fn encode_pass(&mut self, pass: Option<RenderPass>, load: Load) {
+        unsafe {
+            if self.command_buffer.is_none() {
+                self.command_buffer = Some(msg_send![self.command_queue, commandBuffer]);
+            }
+
+            let (descriptor, width_px, height_px) = match pass {
+                None => {
+                    // Read dimensions from the actual pass attachment
+                    // texture, not `screen_size()`. MTKView's
+                    // `drawableSize` and our cached screen size can
+                    // both transition to the new size one frame before
+                    // `currentDrawable`'s texture is recreated; reading
+                    // the attachment directly avoids the gap.
+                    let descriptor: ObjcId =
+                        msg_send_![self.view, currentRenderPassDescriptor];
+                    let color_attachments: ObjcId = msg_send_![descriptor, colorAttachments];
+                    let attachment: ObjcId =
+                        msg_send_![color_attachments, objectAtIndexedSubscript: 0];
+                    let texture: ObjcId = msg_send_![attachment, texture];
+                    let width: u64 = msg_send![texture, width];
+                    let height: u64 = msg_send![texture, height];
+                    (descriptor, width as u32, height as u32)
+                }
+                Some(pass) => {
+                    let pass = &self.passes[pass.0];
+                    // new_render_pass will panic with both color and depth components none
+                    // so unwrap is safe here
+                    let texture = pass
+                        .texture
+                        .first()
+                        .copied()
+                        //.or(pass.depth_texture)
+                        .unwrap();
+
+                    (
+                        pass.render_pass_desc,
+                        self.textures.get(texture).params.width,
+                        self.textures.get(texture).params.height,
+                    )
+                }
+            };
+            assert!(!descriptor.is_null());
+            self.current_pass_width = width_px;
+            self.current_pass_height = height_px;
+
+            let color_attachments = msg_send_![descriptor, colorAttachments];
+            let color_attachment = msg_send_![color_attachments, objectAtIndexedSubscript: 0];
+
+            // If the attachment has a resolve texture, use
+            // `StoreAndMultisampleResolve` (not just
+            // `MultisampleResolve`) so the multisample texture
+            // survives target-switch boundaries within a frame —
+            // a later `Load` on the same target would otherwise
+            // read discarded memory.
+            let resolve_texture: ObjcId = msg_send![color_attachment, resolveTexture];
+            let store_action = if resolve_texture.is_null() {
+                MTLStoreAction::Store
+            } else {
+                MTLStoreAction::StoreAndMultisampleResolve
+            };
+            msg_send_![color_attachment, setStoreAction: store_action];
+
+            match load {
+                Load::Clear(color) => {
+                    msg_send_![color_attachment, setLoadAction: MTLLoadAction::Clear];
+
+                    if let Some(color) = color {
+                        msg_send_![color_attachment, setClearColor:MTLClearColor::new(color.0 as _, color.1 as _, color.2 as _, color.3 as _)];
+                    }
+                }
+                Load::Keep => {
+                    msg_send_![color_attachment, setLoadAction: MTLLoadAction::Load];
+                }
+            }
+
+            let render_encoder = msg_send_![
+                self.command_buffer.unwrap(),
+                renderCommandEncoderWithDescriptor: descriptor
+            ];
+
+            // render_encoder.set_viewport(MTLViewport {
+            //     originX: 0.0,
+            //     originY: 0.0,
+            //     width: w,
+            //     height: h,
+            //     znear: 0.0,
+            //     zfar: 1.0,
+            // });
+            // render_encoder.set_scissor_rect(MTLScissorRect {
+            //     x: 0,
+            //     y: 0,
+            //     width: w as u64,
+            //     height: h as u64,
+            // });
+
+            self.render_encoder = Some(render_encoder);
+        }
+    }
+
+    /// Opens the encoder of a pass begun with nothing encoded yet.
+    fn open_encoder(&mut self) {
+        if let Some((pass, load)) = self.unopened.take() {
+            self.encode_pass(pass, load);
         }
     }
 
@@ -408,6 +626,8 @@ impl MetalContext {
     /// `end_render_pass` defers this so consecutive same-target
     /// begin/end pairs can collapse into one Metal pass.
     fn really_end_encoder(&mut self) {
+        // A pass that only cleared still has to clear.
+        self.open_encoder();
         if let Some(render_encoder) = self.render_encoder.take() {
             unsafe { msg_send_!(render_encoder, endEncoding) };
         }
@@ -448,6 +668,7 @@ impl RenderingBackend for MetalContext {
     }
     fn apply_viewport(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {}
     fn apply_scissor_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.open_encoder();
         assert!(self.render_encoder.is_some());
 
         // Flip against the active pass height, not the screen —
@@ -491,14 +712,12 @@ impl RenderingBackend for MetalContext {
             MipmapFilterMode::Linear => MTLSamplerMipFilter::Linear,
         };
 
+        // The stored descriptor keeps the change: `texture_set_mag_filter`
+        // rebuilds the sampler from it.
         texture.sampler = unsafe {
-            let sampler_descriptor = msg_send_![class!(MTLSamplerDescriptor), new];
-            msg_send_![sampler_descriptor, setMinFilter: filter];
-            msg_send_![sampler_descriptor, setMipFilter: mipmap_filter];
-            msg_send_![
-                self.device,
-                newSamplerStateWithDescriptor: sampler_descriptor
-            ]
+            msg_send_![texture.sampler_descriptor, setMinFilter: filter];
+            msg_send_![texture.sampler_descriptor, setMipFilter: mipmap_filter];
+            msg_send_![self.device, newSamplerStateWithDescriptor: texture.sampler_descriptor]
         };
     }
     fn texture_set_mag_filter(&mut self, texture: TextureId, filter: FilterMode) {
@@ -611,8 +830,76 @@ impl RenderingBackend for MetalContext {
             }
         }
     }
-    fn texture_generate_mipmaps(&mut self, texture: TextureId) {
-        let texture = self.textures.get(texture);
+    fn screen_read_pixels(&mut self, x: u32, y: u32, width: u32, height: u32) -> Option<Vec<u8>> {
+        unsafe {
+            let framebuffer_only: BOOL = msg_send![self.view, framebufferOnly];
+            if framebuffer_only != NO {
+                return None;
+            }
+            let drawable: ObjcId = msg_send![self.view, currentDrawable];
+            if drawable.is_null() {
+                return None;
+            }
+            let texture: ObjcId = msg_send![drawable, texture];
+            let screen_width: u64 = msg_send![texture, width];
+            let screen_height: u64 = msg_send![texture, height];
+            let (x, y, width, height) = (x as u64, y as u64, width as u64, height as u64);
+            if width == 0 || height == 0 || x + width > screen_width || y + height > screen_height {
+                return None;
+            }
+            let raw_format: MTLPixelFormat = msg_send![texture, pixelFormat];
+            let swap_red_blue = match raw_format {
+                MTLPixelFormat::BGRA8Unorm => true,
+                MTLPixelFormat::RGBA8Unorm => false,
+                _ => return None,
+            };
+            // Only a readback that will happen ends the pass in progress.
+            self.really_end_encoder();
+            let bytes_per_row = width as usize * 4;
+            let len = bytes_per_row * height as usize;
+            // Copied on the frame's command buffer, after everything drawn
+            // to the screen so far, through a buffer the CPU can read.
+            let command_buffer = match self.command_buffer {
+                Some(command_buffer) => command_buffer,
+                None => msg_send![self.command_queue, commandBuffer],
+            };
+            let buffer = msg_send_![self.device, newBufferWithLength: len as u64
+                                    options: MTLResourceOptions::StorageModeShared];
+            let encoder = msg_send_![command_buffer, blitCommandEncoder];
+            // Metal counts rows from the top.
+            msg_send_![encoder, copyFromTexture: texture
+                       sourceSlice: 0u64
+                       sourceLevel: 0u64
+                       sourceOrigin: MTLOrigin { x, y: screen_height - y - height, z: 0 }
+                       sourceSize: MTLSize { width, height, depth: 1 }
+                       toBuffer: buffer
+                       destinationOffset: 0u64
+                       destinationBytesPerRow: bytes_per_row as u64
+                       destinationBytesPerImage: len as u64];
+            msg_send_![encoder, endEncoding];
+            msg_send_![command_buffer, commit];
+            msg_send_![command_buffer, waitUntilCompleted];
+            // `commit_frame` presents with whatever command buffer is
+            // current, so the rest of the frame needs a fresh one.
+            self.command_buffer = Some(msg_send![self.command_queue, commandBuffer]);
+
+            let contents: *const u8 = msg_send![buffer, contents];
+            let rows = std::slice::from_raw_parts(contents, len);
+            let mut bytes = Vec::with_capacity(len);
+            for row in rows.chunks_exact(bytes_per_row).rev() {
+                bytes.extend_from_slice(row);
+            }
+            msg_send_![buffer, release];
+            if swap_red_blue {
+                for pixel in bytes.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+            }
+            Some(bytes)
+        }
+    }
+    fn texture_generate_mipmaps(&mut self, id: TextureId) {
+        let texture = self.textures.get(id);
         // Catch the bug at the call site instead of letting Metal
         // assert on `mipmapLevelCount > 1` deep inside the blit
         // encoder. Set `TextureParams::allocate_mipmaps = true` at
@@ -634,6 +921,7 @@ impl RenderingBackend for MetalContext {
             msg_send_![encoder, generateMipmapsForTexture: texture.texture];
             msg_send_![encoder, endEncoding];
         }
+        self.textures.get_mut(id).bound = self.frame;
     }
     fn texture_params(&self, texture: TextureId) -> TextureParams {
         let texture = self.textures.get(texture);
@@ -772,10 +1060,10 @@ impl RenderingBackend for MetalContext {
         }
         let buffer = Buffer {
             raw: vec![buffer],
+            bound: vec![0],
             size,
             options,
             value: 0,
-            next_value: 0,
         };
         self.buffers.push(buffer);
         BufferId(self.buffers.len() - 1)
@@ -786,11 +1074,18 @@ impl RenderingBackend for MetalContext {
             BufferSource::Slice(data) => data,
             _ => panic!("buffer_update expects BufferSource::slice"),
         };
+        let completed_frame = self.completed_frame;
         let buffer = &mut self.buffers[buffer.0];
         assert!(data.size <= buffer.size);
 
-        // Grow `raw` lazily on first hit of a new per-frame max.
-        if buffer.next_value >= buffer.raw.len() {
+        // Storage no draw may still read: the current one if it is free,
+        // else any free one, else a new one.
+        let free = |slot: usize| buffer.bound[slot] <= completed_frame;
+        let slot = if free(buffer.value) {
+            buffer.value
+        } else if let Some(slot) = (0..buffer.raw.len()).find(|&slot| free(slot)) {
+            slot
+        } else {
             let new_slot: ObjcId = unsafe {
                 msg_send![self.device,
                           newBufferWithLength:buffer.size
@@ -800,16 +1095,18 @@ impl RenderingBackend for MetalContext {
                 msg_send_![new_slot, retain];
             }
             buffer.raw.push(new_slot);
-        }
+            buffer.bound.push(0);
+            buffer.raw.len() - 1
+        };
 
         unsafe {
-            let dest: *mut std::ffi::c_void = msg_send![buffer.raw[buffer.next_value], contents];
+            let dest: *mut std::ffi::c_void = msg_send![buffer.raw[slot], contents];
             std::ptr::copy(data.ptr, dest, data.size);
 
             #[cfg(target_os = "macos")]
-            msg_send_![buffer.raw[buffer.next_value], didModifyRange:NSRange::new(0, data.size as u64)];
+            msg_send_![buffer.raw[slot], didModifyRange:NSRange::new(0, data.size as u64)];
         }
-        buffer.value = buffer.next_value;
+        buffer.value = slot;
     }
 
     fn new_shader(
@@ -966,6 +1263,7 @@ impl RenderingBackend for MetalContext {
                 texture: raw_texture,
                 sampler_descriptor,
                 params,
+                bound: 0,
             });
             TextureId(TextureIdInner::Managed(self.textures.0.len() - 1))
         };
@@ -1029,7 +1327,11 @@ impl RenderingBackend for MetalContext {
         height: i32,
         bytes: &[u8],
     ) {
-        let raw_texture = self.textures.get(texture).texture;
+        let Texture {
+            texture: raw_texture,
+            bound,
+            ..
+        } = self.textures.get(texture);
         let region = MTLRegion {
             origin: MTLOrigin {
                 x: x_offset as u64,
@@ -1042,11 +1344,53 @@ impl RenderingBackend for MetalContext {
                 depth: 1,
             },
         };
+        let bytes_per_row = (width * 4) as u64;
+        let storage_mode: u64 = unsafe { msg_send![raw_texture, storageMode] };
+        let mid_pass =
+            (self.render_encoder.is_some() || self.unopened.is_some()) && !self.pending_end_encoder;
+        let in_use = bound > self.completed_frame;
+        // Writing from the CPU would change what draws this frame, or a frame
+        // the GPU may still be running, have already sampled. Copying on the
+        // GPU orders the write after them.
+        if (in_use || storage_mode == MTL_STORAGE_MODE_PRIVATE) && !mid_pass {
+            self.really_end_encoder();
+            let length = bytes_per_row * height as u64;
+            let (staging, offset, owned) = self.stage(&bytes[..length as usize]);
+            unsafe {
+                if self.command_buffer.is_none() {
+                    self.command_buffer = Some(msg_send![self.command_queue, commandBuffer]);
+                }
+                let command_buffer = self.command_buffer.unwrap();
+                let encoder = msg_send_![command_buffer, blitCommandEncoder];
+                msg_send_![encoder, copyFromBuffer: staging
+                           sourceOffset: offset
+                           sourceBytesPerRow: bytes_per_row
+                           sourceBytesPerImage: length
+                           sourceSize: region.size
+                           toTexture: raw_texture
+                           destinationSlice: 0u64
+                           destinationLevel: 0u64
+                           destinationOrigin: region.origin];
+                msg_send_![encoder, endEncoding];
+                if owned {
+                    // The command buffer keeps it until the copy runs.
+                    msg_send_![staging, release];
+                }
+            }
+            // Later updates stay ordered after this copy until it has run.
+            self.textures.get_mut(texture).bound = self.frame;
+            return;
+        }
+        // A copy can't start inside a render pass, so let earlier frames
+        // finish before writing from the CPU.
+        if in_use {
+            self.wait_for_frames_in_flight();
+        }
         unsafe {
             msg_send_![raw_texture, replaceRegion:region
                        mipmapLevel:0
                        withBytes:bytes.as_ptr()
-                       bytesPerRow:(width * 4) as u64];
+                       bytesPerRow:bytes_per_row];
         }
     }
 
@@ -1246,6 +1590,7 @@ impl RenderingBackend for MetalContext {
     }
 
     fn apply_pipeline(&mut self, pipeline: &Pipeline) {
+        self.open_encoder();
         assert!(
             self.render_encoder.is_some(),
             "apply_pipeline before begin_pass"
@@ -1269,6 +1614,7 @@ impl RenderingBackend for MetalContext {
         index_buffer: BufferId,
         textures: &[TextureId],
     ) {
+        self.open_encoder();
         assert!(
             self.render_encoder.is_some(),
             "apply_bindings before begin_pass"
@@ -1282,18 +1628,20 @@ impl RenderingBackend for MetalContext {
                                    setVertexBuffer:buffer.raw[buffer.value]
                                    offset:0
                                    atIndex:(index + 1) as u64];
-                buffer.next_value = buffer.value + 1;
+                buffer.bound[buffer.value] = self.frame;
             }
             let index_buffer = &mut self.buffers[index_buffer.0];
             self.index_buffer = Some(index_buffer.raw[index_buffer.value]);
-            index_buffer.next_value = index_buffer.value + 1;
+            index_buffer.bound[index_buffer.value] = self.frame;
 
             let img_count = textures.len();
             if img_count > 0 {
                 for (n, img) in textures.iter().enumerate() {
+                    let entry = self.textures.get_mut(*img);
+                    entry.bound = self.frame;
                     let Texture {
                         sampler, texture, ..
-                    } = self.textures.get(*img);
+                    } = *entry;
                     msg_send_![render_encoder, setFragmentSamplerState:sampler
                                atIndex:n
                     ];
@@ -1310,6 +1658,7 @@ impl RenderingBackend for MetalContext {
             self.current_pipeline.is_some(),
             "apply_uniforms before apply_pipeline"
         );
+        self.open_encoder();
         assert!(
             self.render_encoder.is_some(),
             "apply_uniforms before begin_pass"
@@ -1317,13 +1666,11 @@ impl RenderingBackend for MetalContext {
 
         let render_encoder = self.render_encoder.unwrap();
 
-        self.current_frame_index = (self.current_frame_index + 1) % NUM_INFLIGHT_FRAMES;
-
         assert!(size < MAX_UNIFORM_BUFFER_SIZE as usize);
 
-        assert!(self.current_ub_offset < MAX_UNIFORM_BUFFER_SIZE);
+        assert!(self.current_ub_offset + size as u64 <= MAX_UNIFORM_BUFFER_SIZE);
 
-        let buffer = self.uniform_buffers[self.current_frame_index];
+        let buffer = self.uniform_buffers[self.frame as usize % self.frames_in_flight];
         unsafe {
             let dest: *mut std::ffi::c_void = msg_send![buffer, contents];
             std::ptr::copy(
@@ -1333,7 +1680,7 @@ impl RenderingBackend for MetalContext {
             );
 
             #[cfg(target_os = "macos")]
-            msg_send_![buffer, didModifyRange:NSRange::new(0, size as u64)];
+            msg_send_![buffer, didModifyRange:NSRange::new(self.current_ub_offset, size as u64)];
 
             msg_send_![render_encoder,
                        setVertexBuffer:buffer
@@ -1352,126 +1699,45 @@ impl RenderingBackend for MetalContext {
     }
 
     fn begin_pass(&mut self, pass: Option<RenderPass>, action: PassAction) {
-        unsafe {
-            // Reuse the deferred encoder if this begin continues the
-            // same target with a load-style action — collapses the
-            // per-draw-call begin/end pattern (e.g. macroquad's) into
-            // one Metal pass, avoiding a store + (for MSAA) resolve
-            // per draw on tile-based GPUs.
-            if self.pending_end_encoder
-                && self.current_pass_target == Some(pass)
-                && matches!(action, PassAction::Nothing)
-            {
+        let load = match action {
+            PassAction::Clear { color, .. } => Load::Clear(color),
+            PassAction::Nothing => Load::Keep,
+        };
+        // An ended pass with nothing encoded on the same target merges
+        // with this one: a later clear replaces its load, and keeping
+        // the contents keeps its clear.
+        if self.pending_end_encoder && self.current_pass_target == Some(pass) {
+            if let Some((_, pending)) = self.unopened.as_mut() {
+                if let Load::Clear(_) = load {
+                    *pending = load;
+                }
                 self.pending_end_encoder = false;
                 return;
             }
-            if self.pending_end_encoder {
-                self.really_end_encoder();
-            }
-
-            if self.command_buffer.is_none() {
-                self.command_buffer = Some(msg_send![self.command_queue, commandBuffer]);
-            }
-
-            let (descriptor, width_px, height_px) = match pass {
-                None => {
-                    // Read dimensions from the actual pass attachment
-                    // texture, not `screen_size()`. MTKView's
-                    // `drawableSize` and our cached screen size can
-                    // both transition to the new size one frame before
-                    // `currentDrawable`'s texture is recreated; reading
-                    // the attachment directly avoids the gap.
-                    let descriptor: ObjcId =
-                        msg_send_![self.view, currentRenderPassDescriptor];
-                    let color_attachments: ObjcId = msg_send_![descriptor, colorAttachments];
-                    let attachment: ObjcId =
-                        msg_send_![color_attachments, objectAtIndexedSubscript: 0];
-                    let texture: ObjcId = msg_send_![attachment, texture];
-                    let width: u64 = msg_send![texture, width];
-                    let height: u64 = msg_send![texture, height];
-                    (descriptor, width as u32, height as u32)
-                }
-                Some(pass) => {
-                    let pass = &self.passes[pass.0];
-                    // new_render_pass will panic with both color and depth components none
-                    // so unwrap is safe here
-                    let texture = pass
-                        .texture
-                        .first()
-                        .copied()
-                        //.or(pass.depth_texture)
-                        .unwrap();
-
-                    (
-                        pass.render_pass_desc,
-                        self.textures.get(texture).params.width,
-                        self.textures.get(texture).params.height,
-                    )
-                }
-            };
-            assert!(!descriptor.is_null());
-            self.current_pass_width = width_px;
-            self.current_pass_height = height_px;
-
-            let color_attachments = msg_send_![descriptor, colorAttachments];
-            let color_attachment = msg_send_![color_attachments, objectAtIndexedSubscript: 0];
-
-            // If the attachment has a resolve texture, use
-            // `StoreAndMultisampleResolve` (not just
-            // `MultisampleResolve`) so the multisample texture
-            // survives target-switch boundaries within a frame —
-            // a later `Load` on the same target would otherwise
-            // read discarded memory.
-            let resolve_texture: ObjcId = msg_send![color_attachment, resolveTexture];
-            let store_action = if resolve_texture.is_null() {
-                MTLStoreAction::Store
-            } else {
-                MTLStoreAction::StoreAndMultisampleResolve
-            };
-            msg_send_![color_attachment, setStoreAction: store_action];
-
-            match action {
-                PassAction::Clear { color, .. } => {
-                    msg_send_![color_attachment, setLoadAction: MTLLoadAction::Clear];
-
-                    if let Some(color) = color {
-                        msg_send_![color_attachment, setClearColor:MTLClearColor::new(color.0 as _, color.1 as _, color.2 as _, color.3 as _)];
-                    }
-                }
-                PassAction::Nothing => {
-                    msg_send_![color_attachment, setLoadAction: MTLLoadAction::Load];
-                }
-            }
-
-            let render_encoder = msg_send_![
-                self.command_buffer.unwrap(),
-                renderCommandEncoderWithDescriptor: descriptor
-            ];
-
-            // render_encoder.set_viewport(MTLViewport {
-            //     originX: 0.0,
-            //     originY: 0.0,
-            //     width: w,
-            //     height: h,
-            //     znear: 0.0,
-            //     zfar: 1.0,
-            // });
-            // render_encoder.set_scissor_rect(MTLScissorRect {
-            //     x: 0,
-            //     y: 0,
-            //     width: w as u64,
-            //     height: h as u64,
-            // });
-
-            self.render_encoder = Some(render_encoder);
-            self.current_pass_target = Some(pass);
-            self.pending_end_encoder = false;
         }
+        // Reuse the deferred encoder if this begin continues the
+        // same target with a load-style action — collapses the
+        // per-draw-call begin/end pattern (e.g. macroquad's) into
+        // one Metal pass, avoiding a store + (for MSAA) resolve
+        // per draw on tile-based GPUs.
+        if self.pending_end_encoder
+            && self.current_pass_target == Some(pass)
+            && matches!(load, Load::Keep)
+        {
+            self.pending_end_encoder = false;
+            return;
+        }
+        if self.pending_end_encoder {
+            self.really_end_encoder();
+        }
+        self.unopened = Some((pass, load));
+        self.current_pass_target = Some(pass);
+        self.pending_end_encoder = false;
     }
 
     fn end_render_pass(&mut self) {
         assert!(
-            self.render_encoder.is_some(),
+            self.render_encoder.is_some() || self.unopened.is_some(),
             "end_render_pass unpaired with begin_render_pass!"
         );
 
@@ -1481,7 +1747,6 @@ impl RenderingBackend for MetalContext {
         self.pending_end_encoder = true;
         self.index_buffer = None;
     }
-
     fn draw(&self, base_element: i32, num_elements: i32, num_instances: i32) {
         assert!(self.render_encoder.is_some(), "draw before begin_pass!");
         let render_encoder = self.render_encoder.unwrap();
@@ -1511,26 +1776,28 @@ impl RenderingBackend for MetalContext {
 
     fn commit_frame(&mut self) {
         // Flush the deferred `endEncoding` from the last
-        // `end_render_pass`.
-        if self.pending_end_encoder {
+        // `end_render_pass`, and encode a pass that only cleared.
+        if self.pending_end_encoder || self.unopened.is_some() {
             self.really_end_encoder();
         }
         unsafe {
             assert!(!self.command_queue.is_null());
             let drawable: ObjcId = msg_send!(self.view, currentDrawable);
             //msg_send_![drawable, retain];
-            msg_send_![self.command_buffer.unwrap(), presentDrawable: drawable];
-            msg_send_![self.command_buffer.unwrap(), commit];
-            msg_send_![self.command_buffer.unwrap(), waitUntilCompleted];
+            let command_buffer = self.command_buffer.unwrap();
+            msg_send_![command_buffer, presentDrawable: drawable];
+            msg_send_![command_buffer, commit];
+            msg_send_![command_buffer, retain];
+            self.in_flight.push_back((self.frame, command_buffer));
+            // The next frame reuses the oldest frame's uniform buffer, so
+            // that frame has to be finished first.
+            while self.in_flight.len() >= self.frames_in_flight {
+                self.wait_for_oldest_frame();
+            }
         }
-        for buffer in &mut self.buffers {
-            buffer.next_value = 0;
-        }
+        self.frame += 1;
         self.current_ub_offset = 0;
         self.current_pipeline = None;
         self.command_buffer = None;
-        if (self.current_frame_index + 1) >= 3 {
-            self.current_frame_index = 0;
-        }
     }
 }

@@ -1347,6 +1347,12 @@ unsafe fn create_metal_view(screen_rect: NSRect, sample_count: i32, _high_dpi: b
     let device = MTLCreateSystemDefaultDevice();
     msg_send_![mtk_view_obj, setDevice: device];
     msg_send_![mtk_view_obj, setUserInteractionEnabled: YES];
+    #[cfg(target_os = "ios")]
+    {
+        msg_send_![mtk_view_obj, setMultipleTouchEnabled: YES];
+        // Lets `screen_read_pixels` copy the drawable.
+        msg_send_![mtk_view_obj, setFramebufferOnly: NO];
+    }
     if sample_count > 1 {
         msg_send_![mtk_view_obj, setSampleCount: sample_count as u64];
     }
@@ -1461,6 +1467,7 @@ pub fn define_app_delegate() -> *const Class {
             crate::set_display(NativeDisplayData {
                 high_dpi: conf.high_dpi,
                 gfx_api: conf.platform.apple_gfx_api,
+                metal_frames_in_flight: conf.platform.metal_frames_in_flight,
                 blocking_event_loop: conf.platform.blocking_event_loop,
                 view: view.view,
                 ..NativeDisplayData::new(conf.window_width, conf.window_height, tx, clipboard)
