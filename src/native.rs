@@ -31,6 +31,8 @@ pub(crate) struct NativeDisplayData {
     pub view_ctrl: crate::native::apple::frameworks::ObjcId,
     #[cfg(target_vendor = "apple")]
     pub gfx_api: crate::conf::AppleGfxApi,
+    #[cfg(target_vendor = "apple")]
+    pub metal_frames_in_flight: usize,
 }
 #[cfg(target_vendor = "apple")]
 unsafe impl Send for NativeDisplayData {}
@@ -60,6 +62,8 @@ impl NativeDisplayData {
             refresh_rate: None,
             #[cfg(target_vendor = "apple")]
             gfx_api: crate::conf::AppleGfxApi::OpenGl,
+            #[cfg(target_vendor = "apple")]
+            metal_frames_in_flight: 1,
             #[cfg(target_vendor = "apple")]
             view: std::ptr::null_mut(),
             #[cfg(any(target_os = "ios", target_os = "tvos"))]

@@ -188,6 +188,13 @@ pub struct Platform {
     /// instead of being cancelled. Suits apps with controls along the top.
     /// Ignored on tvOS, which has no such swipes. Defaults to `false`.
     pub ios_defer_top_edge_gestures: bool,
+
+    /// How many frames the Metal backend lets the GPU work on while the CPU
+    /// prepares the next, from 1 to 3. At 1, the default, each frame waits
+    /// for the GPU to finish it before the next one starts. More overlaps
+    /// the CPU and GPU, at the cost of a frame of latency and of more
+    /// copies of each buffer the app updates every frame.
+    pub metal_frames_in_flight: usize,
 }
 
 impl Default for Platform {
@@ -205,6 +212,7 @@ impl Default for Platform {
             linux_wm_class: "miniquad-application",
             android_panic_hook: true,
             ios_defer_top_edge_gestures: false,
+            metal_frames_in_flight: 1,
         }
     }
 }

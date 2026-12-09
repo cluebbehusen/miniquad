@@ -499,6 +499,11 @@ pub mod window {
         d.gfx_api
     }
     #[cfg(target_vendor = "apple")]
+    pub fn metal_frames_in_flight() -> usize {
+        let d = native_display().lock().unwrap();
+        d.metal_frames_in_flight
+    }
+    #[cfg(target_vendor = "apple")]
     pub fn apple_view() -> crate::native::apple::frameworks::ObjcId {
         let d = native_display().lock().unwrap();
         d.view

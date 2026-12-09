@@ -9,7 +9,8 @@ use super::*;
 
 // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
 const MAX_UNIFORM_BUFFER_SIZE: u64 = 4 * 1024 * 1024;
-const NUM_INFLIGHT_FRAMES: usize = 3;
+const MAX_FRAMES_IN_FLIGHT: usize = 3;
+const MTL_STORAGE_MODE_PRIVATE: u64 = 2;
 // iOS simulator on Apple Silicon Macs (`target_abi = "sim"`) runs
 // iOS arm64 code but issues Metal commands against the host Mac's
 // GPU — which validates with the 256-byte rule, not iOS arm64's
@@ -207,22 +208,22 @@ fn roundup_ub_buffer(current_buffer: u64) -> u64 {
     ((current_buffer) + ((UNIFORM_BUFFER_ALIGN) - 1)) & !((UNIFORM_BUFFER_ALIGN) - 1)
 }
 
-// Per-buffer rotation pool for the within-frame update-draw-update-draw
-// pattern. Metal's `update` doesn't synchronously claim ownership, so
-// each within-frame update needs its own backing `MTLBuffer` to keep
-// the previous update's data alive until the draw consumes it. `raw`
-// grows on demand, so memory tracks actual per-frame usage rather
-// than a fixed worst-case ceiling.
+// Per-buffer rotation pool. Metal's `update` doesn't synchronously
+// claim ownership, so an update can't rewrite storage that a draw of this
+// frame, or of a frame the GPU may still be running, has bound. `raw`
+// grows on demand, so memory tracks actual usage rather than a fixed
+// worst-case ceiling.
 #[derive(Clone, Debug)]
 pub struct Buffer {
     raw: Vec<ObjcId>,
+    /// The frame that last bound each of `raw`; 0 for never.
+    bound: Vec<u64>,
     //buffer_type: BufferType,
     size: usize,
     /// Cached `MTLResourceOptions` for grow-on-demand allocations.
     options: u64,
     //index_type: Option<IndexType>,
     value: usize,
-    next_value: usize,
 }
 
 #[derive(Debug)]
@@ -256,6 +257,8 @@ struct Texture {
     sampler: ObjcId,
     sampler_descriptor: ObjcId,
     params: TextureParams,
+    /// The frame that last bound the texture; 0 for never.
+    bound: u64,
 }
 struct Textures(Vec<Texture>);
 
@@ -295,8 +298,17 @@ pub struct MetalContext {
     pending_end_encoder: bool,
     view: ObjcId,
     device: ObjcId,
-    current_frame_index: usize,
-    uniform_buffers: [ObjcId; 3],
+    /// The frame being encoded, counted from 1.
+    frame: u64,
+    /// Every frame up to this one has finished on the GPU.
+    completed_frame: u64,
+    frames_in_flight: usize,
+    /// Committed frames the GPU may still be running, oldest first, each
+    /// with its retained command buffer.
+    in_flight: std::collections::VecDeque<(u64, ObjcId)>,
+    /// One per frame in flight, so a frame never rewrites uniforms an
+    /// earlier frame's draws still read.
+    uniform_buffers: Vec<ObjcId>,
     // cached index_buffer from apply_bindings
     index_buffer: Option<ObjcId>,
     // cached pipeline from apply_pipeline
@@ -371,14 +383,14 @@ impl MetalContext {
             #[cfg(any(target_os = "ios", target_os = "tvos"))]
             let options = { MTLResourceOptions::CPUCacheModeWriteCombined };
 
-            let uniform_buffers = [
-                msg_send![device, newBufferWithLength:MAX_UNIFORM_BUFFER_SIZE
-                          options:options],
-                msg_send![device, newBufferWithLength:MAX_UNIFORM_BUFFER_SIZE
-                          options:options],
-                msg_send![device, newBufferWithLength:MAX_UNIFORM_BUFFER_SIZE
-                          options:options],
-            ];
+            let frames_in_flight =
+                crate::window::metal_frames_in_flight().clamp(1, MAX_FRAMES_IN_FLIGHT);
+            let uniform_buffers = (0..frames_in_flight)
+                .map(|_| {
+                    msg_send![device, newBufferWithLength:MAX_UNIFORM_BUFFER_SIZE
+                              options:options]
+                })
+                .collect();
 
             MetalContext {
                 command_queue,
@@ -398,7 +410,10 @@ impl MetalContext {
                 index_buffer: None,
                 current_pipeline: None,
                 uniform_buffers,
-                current_frame_index: 1,
+                frame: 1,
+                completed_frame: 0,
+                frames_in_flight,
+                in_flight: std::collections::VecDeque::new(),
                 current_ub_offset: 0,
             }
         }
@@ -837,10 +852,10 @@ impl RenderingBackend for MetalContext {
         }
         let buffer = Buffer {
             raw: vec![buffer],
+            bound: vec![0],
             size,
             options,
             value: 0,
-            next_value: 0,
         };
         self.buffers.push(buffer);
         BufferId(self.buffers.len() - 1)
@@ -851,11 +866,18 @@ impl RenderingBackend for MetalContext {
             BufferSource::Slice(data) => data,
             _ => panic!("buffer_update expects BufferSource::slice"),
         };
+        let completed_frame = self.completed_frame;
         let buffer = &mut self.buffers[buffer.0];
         assert!(data.size <= buffer.size);
 
-        // Grow `raw` lazily on first hit of a new per-frame max.
-        if buffer.next_value >= buffer.raw.len() {
+        // Storage no draw may still read: the current one if it is free,
+        // else any free one, else a new one.
+        let free = |slot: usize| buffer.bound[slot] <= completed_frame;
+        let slot = if free(buffer.value) {
+            buffer.value
+        } else if let Some(slot) = (0..buffer.raw.len()).find(|&slot| free(slot)) {
+            slot
+        } else {
             let new_slot: ObjcId = unsafe {
                 msg_send![self.device,
                           newBufferWithLength:buffer.size
@@ -865,16 +887,18 @@ impl RenderingBackend for MetalContext {
                 msg_send_![new_slot, retain];
             }
             buffer.raw.push(new_slot);
-        }
+            buffer.bound.push(0);
+            buffer.raw.len() - 1
+        };
 
         unsafe {
-            let dest: *mut std::ffi::c_void = msg_send![buffer.raw[buffer.next_value], contents];
+            let dest: *mut std::ffi::c_void = msg_send![buffer.raw[slot], contents];
             std::ptr::copy(data.ptr, dest, data.size);
 
             #[cfg(target_os = "macos")]
-            msg_send_![buffer.raw[buffer.next_value], didModifyRange:NSRange::new(0, data.size as u64)];
+            msg_send_![buffer.raw[slot], didModifyRange:NSRange::new(0, data.size as u64)];
         }
-        buffer.value = buffer.next_value;
+        buffer.value = slot;
     }
 
     fn new_shader(
@@ -1031,6 +1055,7 @@ impl RenderingBackend for MetalContext {
                 texture: raw_texture,
                 sampler_descriptor,
                 params,
+                bound: 0,
             });
             TextureId(TextureIdInner::Managed(self.textures.0.len() - 1))
         };
@@ -1094,7 +1119,11 @@ impl RenderingBackend for MetalContext {
         height: i32,
         bytes: &[u8],
     ) {
-        let raw_texture = self.textures.get(texture).texture;
+        let Texture {
+            texture: raw_texture,
+            bound,
+            ..
+        } = self.textures.get(texture);
         let region = MTLRegion {
             origin: MTLOrigin {
                 x: x_offset as u64,
@@ -1107,11 +1136,45 @@ impl RenderingBackend for MetalContext {
                 depth: 1,
             },
         };
+        let bytes_per_row = (width * 4) as u64;
+        let storage_mode: u64 = unsafe { msg_send![raw_texture, storageMode] };
+        let mid_pass = self.render_encoder.is_some() && !self.pending_end_encoder;
+        // Writing from the CPU would change what draws this frame, or a frame
+        // the GPU may still be running, have already sampled. Copying on the
+        // GPU orders the write after them.
+        if (bound > self.completed_frame || storage_mode == MTL_STORAGE_MODE_PRIVATE) && !mid_pass {
+            self.really_end_encoder();
+            unsafe {
+                if self.command_buffer.is_none() {
+                    self.command_buffer = Some(msg_send![self.command_queue, commandBuffer]);
+                }
+                let command_buffer = self.command_buffer.unwrap();
+                let length = bytes_per_row * height as u64;
+                let staging: ObjcId = msg_send![self.device,
+                                                newBufferWithBytes: bytes.as_ptr()
+                                                length: length
+                                                options: MTLResourceOptions::StorageModeShared];
+                let encoder = msg_send_![command_buffer, blitCommandEncoder];
+                msg_send_![encoder, copyFromBuffer: staging
+                           sourceOffset: 0u64
+                           sourceBytesPerRow: bytes_per_row
+                           sourceBytesPerImage: length
+                           sourceSize: region.size
+                           toTexture: raw_texture
+                           destinationSlice: 0u64
+                           destinationLevel: 0u64
+                           destinationOrigin: region.origin];
+                msg_send_![encoder, endEncoding];
+                // The command buffer keeps the staging buffer until it runs.
+                msg_send_![staging, release];
+            }
+            return;
+        }
         unsafe {
             msg_send_![raw_texture, replaceRegion:region
                        mipmapLevel:0
                        withBytes:bytes.as_ptr()
-                       bytesPerRow:(width * 4) as u64];
+                       bytesPerRow:bytes_per_row];
         }
     }
 
@@ -1347,18 +1410,20 @@ impl RenderingBackend for MetalContext {
                                    setVertexBuffer:buffer.raw[buffer.value]
                                    offset:0
                                    atIndex:(index + 1) as u64];
-                buffer.next_value = buffer.value + 1;
+                buffer.bound[buffer.value] = self.frame;
             }
             let index_buffer = &mut self.buffers[index_buffer.0];
             self.index_buffer = Some(index_buffer.raw[index_buffer.value]);
-            index_buffer.next_value = index_buffer.value + 1;
+            index_buffer.bound[index_buffer.value] = self.frame;
 
             let img_count = textures.len();
             if img_count > 0 {
                 for (n, img) in textures.iter().enumerate() {
+                    let entry = self.textures.get_mut(*img);
+                    entry.bound = self.frame;
                     let Texture {
                         sampler, texture, ..
-                    } = self.textures.get(*img);
+                    } = *entry;
                     msg_send_![render_encoder, setFragmentSamplerState:sampler
                                atIndex:n
                     ];
@@ -1382,13 +1447,11 @@ impl RenderingBackend for MetalContext {
 
         let render_encoder = self.render_encoder.unwrap();
 
-        self.current_frame_index = (self.current_frame_index + 1) % NUM_INFLIGHT_FRAMES;
-
         assert!(size < MAX_UNIFORM_BUFFER_SIZE as usize);
 
-        assert!(self.current_ub_offset < MAX_UNIFORM_BUFFER_SIZE);
+        assert!(self.current_ub_offset + size as u64 <= MAX_UNIFORM_BUFFER_SIZE);
 
-        let buffer = self.uniform_buffers[self.current_frame_index];
+        let buffer = self.uniform_buffers[self.frame as usize % self.frames_in_flight];
         unsafe {
             let dest: *mut std::ffi::c_void = msg_send![buffer, contents];
             std::ptr::copy(
@@ -1398,7 +1461,7 @@ impl RenderingBackend for MetalContext {
             );
 
             #[cfg(target_os = "macos")]
-            msg_send_![buffer, didModifyRange:NSRange::new(0, size as u64)];
+            msg_send_![buffer, didModifyRange:NSRange::new(self.current_ub_offset, size as u64)];
 
             msg_send_![render_encoder,
                        setVertexBuffer:buffer
@@ -1584,18 +1647,23 @@ impl RenderingBackend for MetalContext {
             assert!(!self.command_queue.is_null());
             let drawable: ObjcId = msg_send!(self.view, currentDrawable);
             //msg_send_![drawable, retain];
-            msg_send_![self.command_buffer.unwrap(), presentDrawable: drawable];
-            msg_send_![self.command_buffer.unwrap(), commit];
-            msg_send_![self.command_buffer.unwrap(), waitUntilCompleted];
+            let command_buffer = self.command_buffer.unwrap();
+            msg_send_![command_buffer, presentDrawable: drawable];
+            msg_send_![command_buffer, commit];
+            msg_send_![command_buffer, retain];
+            self.in_flight.push_back((self.frame, command_buffer));
+            // The next frame reuses the oldest frame's uniform buffer, so
+            // that frame has to be finished first.
+            while self.in_flight.len() >= self.frames_in_flight {
+                let (frame, command_buffer) = self.in_flight.pop_front().unwrap();
+                msg_send_![command_buffer, waitUntilCompleted];
+                msg_send_![command_buffer, release];
+                self.completed_frame = frame;
+            }
         }
-        for buffer in &mut self.buffers {
-            buffer.next_value = 0;
-        }
+        self.frame += 1;
         self.current_ub_offset = 0;
         self.current_pipeline = None;
         self.command_buffer = None;
-        if (self.current_frame_index + 1) >= 3 {
-            self.current_frame_index = 0;
-        }
     }
 }
