@@ -54,7 +54,7 @@ struct MainThreadState {
 struct IosDisplay {
     view: ObjcId,
     view_ctrl: ObjcId,
-    /// Drives OpenGL draws; nil for Metal, whose MTKView paces itself.
+    /// Drives every draw, at the pace `apply_pacing` pins.
     display_link: ObjcId,
     /// The target `display_link` calls.
     link_target: ObjcId,
@@ -203,11 +203,11 @@ impl IosDisplay {
         self.apply_pacing();
     }
 
-    /// Moves OpenGL's display link onto the display showing the view, since
-    /// a link ticks with the display of the scene or screen that made it.
+    /// Moves the display link onto the display showing the view, since a
+    /// link ticks with the display of the scene or screen that made it.
     /// Returns whether it made a new link.
     fn follow_with_display_link(&mut self, scene: ObjcId, screen: ObjcId) -> bool {
-        if self.gfx_api != AppleGfxApi::OpenGl || scene.is_null() {
+        if scene.is_null() {
             return false;
         }
         let owner = if self.scene_links { scene } else { screen };
@@ -222,7 +222,7 @@ impl IosDisplay {
     /// disconnects, tick with the main screen until the scene reports the
     /// screen it moved to.
     fn screen_disconnected(&mut self, screen: ObjcId) {
-        if self.gfx_api != AppleGfxApi::OpenGl || screen != self.link_owner {
+        if screen != self.link_owner {
             return;
         }
         let main_screen: ObjcId = unsafe { msg_send![class!(UIScreen), mainScreen] };
@@ -264,20 +264,13 @@ impl IosDisplay {
             return;
         }
         let rate = self.max_fps as f32 / self.frame_interval as f32;
+        let range = CAFrameRateRange {
+            minimum: rate,
+            maximum: rate,
+            preferred: rate,
+        };
         unsafe {
-            match self.gfx_api {
-                AppleGfxApi::OpenGl => {
-                    let range = CAFrameRateRange {
-                        minimum: rate,
-                        maximum: rate,
-                        preferred: rate,
-                    };
-                    msg_send_![self.display_link, setPreferredFrameRateRange: range];
-                }
-                AppleGfxApi::Metal => {
-                    msg_send_![self.view, setPreferredFramesPerSecond: rate.round() as isize];
-                }
-            }
+            msg_send_![self.display_link, setPreferredFrameRateRange: range];
         }
     }
 
@@ -1136,30 +1129,42 @@ fn draw_frame(payload: &mut IosDisplay) {
 pub fn define_glk_or_mtk_view_dlg(superclass: &Class) -> *const Class {
     let mut decl = ClassDecl::new("QuadViewDlg", superclass).unwrap();
 
+    // Runs only from `display_link_fired:`'s `draw`, which has already
+    // followed the screen and decided to draw.
     extern "C" fn draw_in_mtk_view(this: &Object, _: Sel, _: ObjcId) {
         let payload = get_window_payload(this);
-        payload.follow_screen();
         if payload.event_handler.is_none() {
             payload.init_event_handler();
         }
-        if process_events(payload) {
-            draw_frame(payload);
-        }
+        draw_frame(payload);
     }
 
-    // MTKView runs its own display link; GLKView does not, so OpenGL
-    // registers this with a `CADisplayLink`. Deciding before `display`
-    // keeps a skipped refresh from presenting an undrawn renderbuffer.
+    // Both views draw from this `CADisplayLink`, made by the display
+    // showing the window and pinned to the frame rate's pace; MTKView's own
+    // timer is paused. Deciding before `display` or `draw` keeps a skipped
+    // refresh from presenting an undrawn frame.
     extern "C" fn display_link_fired(this: &Object, _: Sel, _: ObjcId) {
         let payload = get_window_payload(this);
-        // Like MTKView, wait until the scene puts the view in a window.
+        // Wait until the scene puts the view in a window.
         let window: ObjcId = unsafe { msg_send![payload.view, window] };
         if window.is_null() {
             return;
         }
         payload.follow_screen();
-        if payload.event_handler.is_none() || process_events(payload) {
-            unsafe { msg_send_![payload.view, display] };
+        match payload.gfx_api {
+            AppleGfxApi::OpenGl => {
+                if payload.event_handler.is_none() || process_events(payload) {
+                    unsafe { msg_send_![payload.view, display] };
+                }
+            }
+            AppleGfxApi::Metal => {
+                if payload.event_handler.is_none() {
+                    payload.init_event_handler();
+                }
+                if process_events(payload) {
+                    unsafe { msg_send_![payload.view, draw] };
+                }
+            }
         }
     }
 
@@ -1339,10 +1344,10 @@ unsafe fn create_metal_view(screen_rect: NSRect, sample_count: i32, _high_dpi: b
 
     msg_send_![view_ctrl_obj, setView: mtk_view_obj];
 
-    // Continuous draw — `CADisplayLink` drives `drawInMTKView:` on
-    // the main thread at `preferredFramesPerSecond`.
+    // Paused, so the view draws only when `display_link_fired:` calls
+    // `draw`, at the pace the window screen's display link is pinned to.
     msg_send_![mtk_view_obj, setEnableSetNeedsDisplay: NO];
-    msg_send_![mtk_view_obj, setPaused: NO];
+    msg_send_![mtk_view_obj, setPaused: YES];
     msg_send_![mtk_view_obj, setDelegate: mtk_view_dlg_obj];
     let device = MTLCreateSystemDefaultDevice();
     msg_send_![mtk_view_obj, setDevice: device];
@@ -1487,14 +1492,11 @@ pub fn define_app_delegate() -> *const Class {
                 },
             }));
 
-            // GLKView has no display link of its own, so OpenGL gets one.
-            let display_link: ObjcId = if conf.platform.apple_gfx_api == AppleGfxApi::OpenGl {
-                msg_send![class!(CADisplayLink),
-                    displayLinkWithTarget: view.view_dlg
-                    selector: sel!(displayLinkFired:)]
-            } else {
-                nil
-            };
+            // Replaced by one from the window's scene or screen once the
+            // view has a window; see `follow_screen`.
+            let display_link: ObjcId = msg_send![class!(CADisplayLink),
+                displayLinkWithTarget: view.view_dlg
+                selector: sel!(displayLinkFired:)];
 
             let scene_links: BOOL = msg_send![class!(UIWindowScene),
                 instancesRespondToSelector: sel!(displayLinkWithTarget:selector:)];
@@ -1575,13 +1577,11 @@ pub fn define_app_delegate() -> *const Class {
                 name: screen_did_disconnect_name
                 object: nil];
 
-            // No background render thread — `CADisplayLink` drives
-            // `drawInMTKView:` directly, and `displayLinkFired:` for OpenGL.
-            if !display_link.is_null() {
-                let main_run_loop: ObjcId = msg_send![class!(NSRunLoop), mainRunLoop];
-                msg_send_![display_link, addToRunLoop: main_run_loop
-                    forMode: NSRunLoopCommonModes];
-            }
+            // No background render thread: `displayLinkFired:` draws on the
+            // main thread.
+            let main_run_loop: ObjcId = msg_send![class!(NSRunLoop), mainRunLoop];
+            msg_send_![display_link, addToRunLoop: main_run_loop
+                forMode: NSRunLoopCommonModes];
         }
         YES
     }
