@@ -663,21 +663,28 @@ impl RenderingBackend for MetalContext {
         let buffer = &self.buffers[buffer.0];
         buffer.size
     }
+    // Deleted entries stay in their tables but hold no freed pointer, so a
+    // deleted handle used later cannot message a deallocated object: a
+    // buffer refuses with a panic, and a texture's messages go to nil.
     fn delete_buffer(&mut self, buffer: BufferId) {
-        let buffer = &self.buffers[buffer.0];
+        let buffer = &mut self.buffers[buffer.0];
         unsafe {
-            for buffer in &buffer.raw {
-                msg_send_![*buffer, release];
+            for buffer in buffer.raw.drain(..) {
+                msg_send_![buffer, release];
             }
         }
+        buffer.bound.clear();
     }
     fn delete_texture(&mut self, texture: TextureId) {
-        let texture = self.textures.get(texture);
+        let texture = self.textures.get_mut(texture);
         unsafe {
             msg_send_![texture.texture, release];
             msg_send_![texture.sampler, release];
             msg_send_![texture.sampler_descriptor, release];
         }
+        texture.texture = nil;
+        texture.sampler = nil;
+        texture.sampler_descriptor = nil;
     }
     fn apply_viewport(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {}
     fn apply_scissor_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
@@ -1086,6 +1093,7 @@ impl RenderingBackend for MetalContext {
         };
         let completed_frame = self.completed_frame;
         let buffer = &mut self.buffers[buffer.0];
+        assert!(!buffer.raw.is_empty(), "buffer_update on a deleted buffer");
         assert!(data.size <= buffer.size);
 
         // Storage no draw may still read: the current one if it is free,
@@ -1631,6 +1639,7 @@ impl RenderingBackend for MetalContext {
             let render_encoder = self.render_encoder.unwrap();
             for (index, vertex_buffer) in vertex_buffers.iter().enumerate() {
                 let buffer = &mut self.buffers[vertex_buffer.0];
+                assert!(!buffer.raw.is_empty(), "apply_bindings with a deleted buffer");
                 let () = msg_send![render_encoder,
                                    setVertexBuffer:buffer.raw[buffer.value]
                                    offset:0
@@ -1638,6 +1647,7 @@ impl RenderingBackend for MetalContext {
                 buffer.bound[buffer.value] = self.frame;
             }
             let index_buffer = &mut self.buffers[index_buffer.0];
+            assert!(!index_buffer.raw.is_empty(), "apply_bindings with a deleted buffer");
             self.index_buffer = Some(index_buffer.raw[index_buffer.value]);
             index_buffer.bound[index_buffer.value] = self.frame;
 
