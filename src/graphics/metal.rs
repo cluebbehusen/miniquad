@@ -281,6 +281,17 @@ struct Texture {
     /// never.
     bound: u64,
 }
+
+impl Texture {
+    /// Swaps in a sampler built from the stored descriptor and releases the
+    /// old one; command buffers still encoding it keep their own reference.
+    unsafe fn rebuild_sampler(&mut self, device: ObjcId) {
+        let sampler = msg_send_![device, newSamplerStateWithDescriptor: self.sampler_descriptor];
+        msg_send_![self.sampler, release];
+        self.sampler = sampler;
+    }
+}
+
 struct Textures(Vec<Texture>);
 
 impl Textures {
@@ -652,19 +663,28 @@ impl RenderingBackend for MetalContext {
         let buffer = &self.buffers[buffer.0];
         buffer.size
     }
+    // Deleted entries stay in their tables but hold no freed pointer, so a
+    // deleted handle used later cannot message a deallocated object: a
+    // buffer refuses with a panic, and a texture's messages go to nil.
     fn delete_buffer(&mut self, buffer: BufferId) {
-        let buffer = &self.buffers[buffer.0];
+        let buffer = &mut self.buffers[buffer.0];
         unsafe {
-            for buffer in &buffer.raw {
-                msg_send_![*buffer, release];
+            for buffer in buffer.raw.drain(..) {
+                msg_send_![buffer, release];
             }
         }
+        buffer.bound.clear();
     }
     fn delete_texture(&mut self, texture: TextureId) {
-        let texture = self.textures.get(texture);
+        let texture = self.textures.get_mut(texture);
         unsafe {
             msg_send_![texture.texture, release];
+            msg_send_![texture.sampler, release];
+            msg_send_![texture.sampler_descriptor, release];
         }
+        texture.texture = nil;
+        texture.sampler = nil;
+        texture.sampler_descriptor = nil;
     }
     fn apply_viewport(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {}
     fn apply_scissor_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
@@ -714,11 +734,11 @@ impl RenderingBackend for MetalContext {
 
         // The stored descriptor keeps the change: `texture_set_mag_filter`
         // rebuilds the sampler from it.
-        texture.sampler = unsafe {
+        unsafe {
             msg_send_![texture.sampler_descriptor, setMinFilter: filter];
             msg_send_![texture.sampler_descriptor, setMipFilter: mipmap_filter];
-            msg_send_![self.device, newSamplerStateWithDescriptor: texture.sampler_descriptor]
-        };
+            texture.rebuild_sampler(self.device);
+        }
     }
     fn texture_set_mag_filter(&mut self, texture: TextureId, filter: FilterMode) {
         let texture = self.textures.get_mut(texture);
@@ -728,10 +748,10 @@ impl RenderingBackend for MetalContext {
             FilterMode::Linear => MTLSamplerMinMagFilter::Linear,
         };
 
-        texture.sampler = unsafe {
+        unsafe {
             msg_send_![texture.sampler_descriptor, setMagFilter: filter];
-            msg_send_![self.device, newSamplerStateWithDescriptor: texture.sampler_descriptor]
-        };
+            texture.rebuild_sampler(self.device);
+        }
     }
     fn texture_set_wrap(&mut self, texture: TextureId, wrap_x: TextureWrap, wrap_y: TextureWrap) {
         let texture = self.textures.get_mut(texture);
@@ -748,12 +768,12 @@ impl RenderingBackend for MetalContext {
             TextureWrap::Clamp => MTLSamplerAddressMode::ClampToEdge,
         };
 
-        texture.sampler = unsafe {
+        unsafe {
             //msg_send_![texture.sampler_descriptor, setRAddressMode: wrap];
             msg_send_![texture.sampler_descriptor, setSAddressMode: wrap_s];
             msg_send_![texture.sampler_descriptor, setTAddressMode: wrap_t];
-            msg_send_![self.device, newSamplerStateWithDescriptor: texture.sampler_descriptor]
-        };
+            texture.rebuild_sampler(self.device);
+        }
     }
     fn texture_resize(
         &mut self,
@@ -1055,9 +1075,6 @@ impl RenderingBackend for MetalContext {
                           options:options]
             }
         };
-        unsafe {
-            msg_send_![buffer, retain];
-        }
         let buffer = Buffer {
             raw: vec![buffer],
             bound: vec![0],
@@ -1076,6 +1093,7 @@ impl RenderingBackend for MetalContext {
         };
         let completed_frame = self.completed_frame;
         let buffer = &mut self.buffers[buffer.0];
+        assert!(!buffer.raw.is_empty(), "buffer_update on a deleted buffer");
         assert!(data.size <= buffer.size);
 
         // Storage no draw may still read: the current one if it is free,
@@ -1091,9 +1109,6 @@ impl RenderingBackend for MetalContext {
                           newBufferWithLength:buffer.size
                           options:buffer.options]
             };
-            unsafe {
-                msg_send_![new_slot, retain];
-            }
             buffer.raw.push(new_slot);
             buffer.bound.push(0);
             buffer.raw.len() - 1
@@ -1231,8 +1246,9 @@ impl RenderingBackend for MetalContext {
         }
 
         let texture = unsafe {
+            // Objects from `new…` arrive owned: `delete_texture` releases
+            // the descriptor, sampler and texture once each.
             let sampler_descriptor = msg_send_![class!(MTLSamplerDescriptor), new];
-            msg_send_![sampler_descriptor, retain];
             let min_filter = match params.min_filter {
                 FilterMode::Nearest => MTLSamplerMinMagFilter::Nearest,
                 FilterMode::Linear => MTLSamplerMinMagFilter::Linear,
@@ -1257,7 +1273,6 @@ impl RenderingBackend for MetalContext {
                 newSamplerStateWithDescriptor: sampler_descriptor
             ];
             let raw_texture = msg_send_![self.device, newTextureWithDescriptor: descriptor];
-            msg_send_![raw_texture, retain];
             self.textures.0.push(Texture {
                 sampler: sampler_state,
                 texture: raw_texture,
@@ -1624,6 +1639,7 @@ impl RenderingBackend for MetalContext {
             let render_encoder = self.render_encoder.unwrap();
             for (index, vertex_buffer) in vertex_buffers.iter().enumerate() {
                 let buffer = &mut self.buffers[vertex_buffer.0];
+                assert!(!buffer.raw.is_empty(), "apply_bindings with a deleted buffer");
                 let () = msg_send![render_encoder,
                                    setVertexBuffer:buffer.raw[buffer.value]
                                    offset:0
@@ -1631,6 +1647,7 @@ impl RenderingBackend for MetalContext {
                 buffer.bound[buffer.value] = self.frame;
             }
             let index_buffer = &mut self.buffers[index_buffer.0];
+            assert!(!index_buffer.raw.is_empty(), "apply_bindings with a deleted buffer");
             self.index_buffer = Some(index_buffer.raw[index_buffer.value]);
             index_buffer.bound[index_buffer.value] = self.frame;
 
