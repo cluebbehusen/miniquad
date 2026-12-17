@@ -1468,6 +1468,9 @@ unsafe fn perform_redraw(
         if let Some(frame_pacer) = display.frame_pacer.as_mut() {
             frame_pacer.last_output = None;
         }
+        if let Some(link_pacer) = display.link_pacer.as_mut() {
+            link_pacer.last_target = None;
+        }
     }
 
     let mut updated = false;
@@ -1681,7 +1684,11 @@ where
     let distant_future: ObjcId = msg_send![class!(NSDate), distantFuture];
     let distant_past: ObjcId = msg_send![class!(NSDate), distantPast];
     display.follow_display();
-    display.link_pacer = LinkPacer::new(display.view);
+    // A blocking loop waits for events alone; a link would wake it on every
+    // refresh.
+    if !conf.platform.blocking_event_loop {
+        display.link_pacer = LinkPacer::new(display.view);
+    }
     let mut next_pacer_attempt = Instant::now() + PACER_RETRY;
     let mut done = false;
     while !(done || crate::native_display().lock().unwrap().quit_ordered) {
