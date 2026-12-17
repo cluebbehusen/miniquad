@@ -24,6 +24,17 @@ pub(crate) struct NativeDisplayData {
     pub dropped_files: DroppedFiles,
     pub blocking_event_loop: bool,
     pub refresh_rate: Option<f64>,
+    /// The display time the frame being drawn covers, where the platform
+    /// times frames by the display; see `window::display_frame_time`.
+    pub display_frame_time: Option<f64>,
+    /// How long the frame being drawn must stay on screen once shown, so
+    /// frames on every `n`th refresh hold evenly.
+    #[cfg(target_os = "macos")]
+    pub present_min_duration: Option<f64>,
+    /// When the frame being drawn should reach the screen, in host seconds,
+    /// where a display link says.
+    #[cfg(target_os = "macos")]
+    pub present_at: Option<f64>,
 
     #[cfg(target_vendor = "apple")]
     pub view: crate::native::apple::frameworks::ObjcId,
@@ -60,6 +71,11 @@ impl NativeDisplayData {
             dropped_files: Default::default(),
             blocking_event_loop: false,
             refresh_rate: None,
+            display_frame_time: None,
+            #[cfg(target_os = "macos")]
+            present_min_duration: None,
+            #[cfg(target_os = "macos")]
+            present_at: None,
             #[cfg(target_vendor = "apple")]
             gfx_api: crate::conf::AppleGfxApi::OpenGl,
             #[cfg(target_vendor = "apple")]
@@ -70,6 +86,16 @@ impl NativeDisplayData {
             view_ctrl: std::ptr::null_mut(),
         }
     }
+}
+
+/// The display time between the presentation times of two frames, in
+/// seconds: `None` for the first frame, and for a gap no steady display
+/// gives, as after sleep or a move to another display, so wall time stands
+/// in there.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn display_delta(previous: Option<f64>, now: f64) -> Option<f64> {
+    let delta = now - previous?;
+    (delta > 0. && delta <= 0.25).then_some(delta)
 }
 
 #[derive(Debug)]

@@ -334,7 +334,7 @@ extern "C" {
     pub fn CVDisplayLinkGetNominalOutputVideoRefreshPeriod(display_link: CVDisplayLinkRef) -> CVTime;
 }
 
-#[cfg(any(target_os = "ios", target_os = "tvos"))]
+#[cfg(target_vendor = "apple")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CAFrameRateRange {
@@ -343,7 +343,7 @@ pub struct CAFrameRateRange {
     pub preferred: f32,
 }
 
-#[cfg(any(target_os = "ios", target_os = "tvos"))]
+#[cfg(target_vendor = "apple")]
 unsafe impl Encode for CAFrameRateRange {
     fn encode() -> Encoding {
         let encoding = format!(

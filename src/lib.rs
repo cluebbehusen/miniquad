@@ -428,6 +428,18 @@ pub mod window {
         d.refresh_rate
     }
 
+    /// The display time the frame being drawn covers, in seconds: from the
+    /// refresh the previous frame was presented for to the one this frame
+    /// is presented for. Motion that advances by it steps evenly with what
+    /// the display shows, however the frame's own work ran. `None` where it
+    /// is unknown: on the first frame, after a gap such as sleep or a move
+    /// to another display, and on platforms other than macOS, iOS and tvOS,
+    /// where the time between frames stands in.
+    pub fn display_frame_time() -> Option<f64> {
+        let d = native_display().lock().unwrap();
+        d.display_frame_time
+    }
+
     /// Present a frame on every `interval`th refresh of the display the
     /// window is on: 1 draws on every refresh, 2 on every other one, and
     /// so on. 0 counts as 1. Pacing follows the display's own refresh, so

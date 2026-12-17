@@ -65,6 +65,8 @@ struct IosDisplay {
     /// between displays (iOS and tvOS 27); before that, links come from a
     /// screen and are remade when the scene moves.
     scene_links: bool,
+    /// The `targetTimestamp` of the last frame drawn.
+    last_target: Option<f64>,
     _textfield_dlg: ObjcId,
     textfield: ObjcId,
     gfx_api: conf::AppleGfxApi,
@@ -185,6 +187,15 @@ impl IosDisplay {
     fn set_frame_interval(&mut self, interval: u32) {
         self.frame_interval = interval;
         self.apply_pacing();
+    }
+
+    /// Records the display time the frame `link` is about to draw covers:
+    /// from the last drawn frame's target refresh to this one's.
+    fn time_frame(&mut self, link: ObjcId) {
+        let target: f64 = unsafe { msg_send![link, targetTimestamp] };
+        native_display().lock().unwrap().display_frame_time =
+            crate::native::display_delta(self.last_target, target);
+        self.last_target = Some(target);
     }
 
     /// Follows the screen showing the view, whose maximum changes when the
@@ -1143,7 +1154,7 @@ pub fn define_glk_or_mtk_view_dlg(superclass: &Class) -> *const Class {
     // showing the window and pinned to the frame rate's pace; MTKView's own
     // timer is paused. Deciding before `display` or `draw` keeps a skipped
     // refresh from presenting an undrawn frame.
-    extern "C" fn display_link_fired(this: &Object, _: Sel, _: ObjcId) {
+    extern "C" fn display_link_fired(this: &Object, _: Sel, link: ObjcId) {
         let payload = get_window_payload(this);
         // Wait until the scene puts the view in a window.
         let window: ObjcId = unsafe { msg_send![payload.view, window] };
@@ -1154,6 +1165,7 @@ pub fn define_glk_or_mtk_view_dlg(superclass: &Class) -> *const Class {
         match payload.gfx_api {
             AppleGfxApi::OpenGl => {
                 if payload.event_handler.is_none() || process_events(payload) {
+                    payload.time_frame(link);
                     unsafe { msg_send_![payload.view, display] };
                 }
             }
@@ -1162,6 +1174,7 @@ pub fn define_glk_or_mtk_view_dlg(superclass: &Class) -> *const Class {
                     payload.init_event_handler();
                 }
                 if process_events(payload) {
+                    payload.time_frame(link);
                     unsafe { msg_send_![payload.view, draw] };
                 }
             }
@@ -1507,6 +1520,7 @@ pub fn define_app_delegate() -> *const Class {
                 link_target: view.view_dlg,
                 link_owner: nil,
                 scene_links: scene_links == YES,
+                last_target: None,
                 textfield,
                 _textfield_dlg: textfield_dlg,
                 gfx_api: conf.platform.apple_gfx_api,

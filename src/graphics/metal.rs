@@ -1802,7 +1802,27 @@ impl RenderingBackend for MetalContext {
             let drawable: ObjcId = msg_send!(self.view, currentDrawable);
             //msg_send_![drawable, retain];
             let command_buffer = self.command_buffer.unwrap();
-            msg_send_![command_buffer, presentDrawable: drawable];
+            // A frame with a target time is shown at it. Otherwise a frame
+            // paced to every `n`th refresh holds for all `n`, so a late one
+            // doesn't leave its neighbours on screen unevenly.
+            #[cfg(target_os = "macos")]
+            let (at, hold) = {
+                let d = crate::native_display().lock().unwrap();
+                (d.present_at, d.present_min_duration)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (at, hold): (Option<f64>, Option<f64>) = (None, None);
+            match (at, hold) {
+                (Some(time), _) => {
+                    msg_send_![command_buffer, presentDrawable: drawable atTime: time];
+                }
+                (None, Some(duration)) => {
+                    msg_send_![command_buffer, presentDrawable: drawable afterMinimumDuration: duration];
+                }
+                (None, None) => {
+                    msg_send_![command_buffer, presentDrawable: drawable];
+                }
+            }
             msg_send_![command_buffer, commit];
             msg_send_![command_buffer, retain];
             self.in_flight.push_back((self.frame, command_buffer));
