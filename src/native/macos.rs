@@ -1194,7 +1194,9 @@ fn define_link_target_class() -> *const Class {
     let superclass = class!(NSObject);
     let mut decl = ClassDecl::new("AftermineLinkTarget", superclass).unwrap();
     extern "C" fn step(_: &Object, _: Sel, link: ObjcId) {
-        unsafe {
+        // The loop around the wait drains no pool, so the event made here
+        // goes with this one.
+        objc::rc::autoreleasepool(|| unsafe {
             let target: f64 = msg_send![link, targetTimestamp];
             LINK_TARGET.store(target.to_bits(), Ordering::Relaxed);
             LINK_FIRES.fetch_add(1, Ordering::Relaxed);
@@ -1212,7 +1214,7 @@ fn define_link_target_class() -> *const Class {
                 data2: 0i64];
             let app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
             let () = msg_send![app, postEvent: event atStart: NO];
-        }
+        })
     }
     unsafe {
         decl.add_method(sel!(step:), step as extern "C" fn(&Object, Sel, ObjcId));
@@ -1705,20 +1707,23 @@ where
             let wanted = link.last_fire + u64::from(display.frame_interval.max(1));
             let deadline = Instant::now() + Duration::from_millis(50) * display.frame_interval.max(1);
             while LINK_FIRES.load(Ordering::Acquire) < wanted && Instant::now() < deadline {
-                let until: ObjcId = msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.05f64];
-                let event: ObjcId = msg_send![ns_app, nextEventMatchingMask: NSEventMask::NSAnyEventMask untilDate: until inMode:NSDefaultRunLoopMode dequeue:YES];
-                if event.is_null() {
-                    continue;
-                }
-                let kind: u64 = msg_send![event, type];
-                if kind == NSEventType::NSApplicationDefined as u64 {
-                    let data: i64 = msg_send![event, data1];
-                    if data == LINK_WAKE {
-                        continue;
+                // Dequeued events are autoreleased, and arrive once a refresh.
+                objc::rc::autoreleasepool(|| {
+                    let until: ObjcId = msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.05f64];
+                    let event: ObjcId = msg_send![ns_app, nextEventMatchingMask: NSEventMask::NSAnyEventMask untilDate: until inMode:NSDefaultRunLoopMode dequeue:YES];
+                    if event.is_null() {
+                        return;
                     }
-                }
-                display.generate_swallowed_key_events(event);
-                let () = msg_send![ns_app, sendEvent: event];
+                    let kind: u64 = msg_send![event, type];
+                    if kind == NSEventType::NSApplicationDefined as u64 {
+                        let data: i64 = msg_send![event, data1];
+                        if data == LINK_WAKE {
+                            return;
+                        }
+                    }
+                    display.generate_swallowed_key_events(event);
+                    let () = msg_send![ns_app, sendEvent: event];
+                });
             }
             let target = f64::from_bits(LINK_TARGET.load(Ordering::Relaxed));
             let link = display.link_pacer.as_mut().unwrap();
