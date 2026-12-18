@@ -48,6 +48,9 @@ pub struct MacosDisplay {
     last_paint_start_time: Instant,
     blocking_event_loop: bool,
     frame_pacer: Option<FramePacer>,
+    /// The view's own display link, pinned to the frame rate, which paces
+    /// frames in place of `frame_pacer`'s wait where macOS offers one.
+    link_pacer: Option<LinkPacer>,
     frame_interval: u32,
 }
 
@@ -256,7 +259,7 @@ impl MacosDisplay {
         let Some(display_id) = window_display_id(self.window) else {
             return;
         };
-        match self.frame_pacer.as_ref() {
+        match self.frame_pacer.as_mut() {
             Some(frame_pacer) => frame_pacer.set_display(display_id),
             None => self.frame_pacer = FramePacer::new(display_id),
         }
@@ -1116,12 +1119,15 @@ struct Refreshes {
     count: u64,
     /// The count the waiting main loop wakes at.
     wake_at: u64,
+    /// When the latest refresh is shown, in seconds on the link's video
+    /// clock.
+    output: f64,
 }
 
 extern "C" fn display_link_frame_ready_callback(
     _display_link: CVDisplayLinkRef,
     now: *const CVTimeStamp,
-    _output_time: *const CVTimeStamp,
+    output_time: *const CVTimeStamp,
     _flags_in: CVOptionFlags,
     _flags_out: *mut CVOptionFlags,
     display_link_context: *mut c_void,
@@ -1138,6 +1144,11 @@ extern "C" fn display_link_frame_ready_callback(
         }
         if let Ok(mut refreshes) = frame_signal.refreshes.lock() {
             refreshes.count += 1;
+            if let Some(output) = output_time.as_ref() {
+                if output.video_time_scale > 0 {
+                    refreshes.output = output.video_time as f64 / output.video_time_scale as f64;
+                }
+            }
             if refreshes.count == refreshes.wake_at {
                 frame_signal.cond.notify_one();
             }
@@ -1151,6 +1162,109 @@ struct FramePacer {
     frame_signal: Box<FrameSignal>,
     /// The refresh count the last wait returned at.
     last: u64,
+    /// When the refresh the last wait returned at is shown; `None` until a
+    /// wait returns, and again after the link moves to another display or
+    /// a frame draws outside the main loop.
+    last_output: Option<f64>,
+}
+
+/// The view's display link fires so far.
+static LINK_FIRES: AtomicU64 = AtomicU64::new(0);
+/// The `targetTimestamp` of the link's latest fire, as `f64` bits.
+static LINK_TARGET: AtomicU64 = AtomicU64::new(0);
+/// `data1` of the event the link posts to wake the main loop.
+const LINK_WAKE: i64 = 0x4146_5452;
+
+/// Paces frames from the view's own `CADisplayLink` (macOS 14), pinned to the
+/// rate the frame interval asks for, as the iOS backend does. A link tells
+/// the system the rate the app means to draw at; without one, a fullscreen
+/// window presenting as fast as it can was seen to settle for seconds at a
+/// time into showing every other frame twice.
+struct LinkPacer {
+    link: ObjcId,
+    /// The target timestamp of the last frame the loop drew.
+    last_target: Option<f64>,
+    /// The rate the link is pinned to, once pinned.
+    rate: Option<f32>,
+    /// `LINK_FIRES` when the last frame began.
+    last_fire: u64,
+}
+
+fn define_link_target_class() -> *const Class {
+    let superclass = class!(NSObject);
+    let mut decl = ClassDecl::new("AftermineLinkTarget", superclass).unwrap();
+    extern "C" fn step(_: &Object, _: Sel, link: ObjcId) {
+        // The loop around the wait drains no pool, so the event made here
+        // goes with this one.
+        objc::rc::autoreleasepool(|| unsafe {
+            let target: f64 = msg_send![link, targetTimestamp];
+            LINK_TARGET.store(target.to_bits(), Ordering::Relaxed);
+            LINK_FIRES.fetch_add(1, Ordering::Relaxed);
+            // The main loop waits inside `nextEventMatchingMask:`, which only
+            // returns for an event.
+            let event: ObjcId = msg_send![class!(NSEvent),
+                otherEventWithType: NSEventType::NSApplicationDefined as u64
+                location: NSPoint { x: 0., y: 0. }
+                modifierFlags: 0u64
+                timestamp: 0.0f64
+                windowNumber: 0i64
+                context: nil
+                subtype: 0i16
+                data1: LINK_WAKE
+                data2: 0i64];
+            let app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let () = msg_send![app, postEvent: event atStart: NO];
+        })
+    }
+    unsafe {
+        decl.add_method(sel!(step:), step as extern "C" fn(&Object, Sel, ObjcId));
+    }
+    decl.register()
+}
+
+impl LinkPacer {
+    fn new(view: ObjcId) -> Option<Self> {
+        unsafe {
+            let offered: BOOL =
+                msg_send![view, respondsToSelector: sel!(displayLinkWithTarget:selector:)];
+            if offered == NO {
+                return None;
+            }
+            let target: ObjcId = msg_send![define_link_target_class(), new];
+            let link: ObjcId = msg_send![view, displayLinkWithTarget: target selector: sel!(step:)];
+            if link.is_null() {
+                return None;
+            }
+            let () = msg_send![link, retain];
+            let run_loop: ObjcId = msg_send![class!(NSRunLoop), currentRunLoop];
+            let () = msg_send![link, addToRunLoop: run_loop forMode: NSRunLoopCommonModes];
+            Some(Self {
+                link,
+                last_target: None,
+                rate: None,
+                last_fire: 0,
+            })
+        }
+    }
+
+    /// Pins the link to the display's full `hz`. A frame interval above 1
+    /// skips fires instead: a link pinned below the refresh was seen to keep
+    /// firing at it.
+    fn pin(&mut self, hz: f64) {
+        let rate = hz as f32;
+        if self.rate == Some(rate) {
+            return;
+        }
+        self.rate = Some(rate);
+        let range = CAFrameRateRange {
+            minimum: rate,
+            maximum: rate,
+            preferred: rate,
+        };
+        unsafe {
+            msg_send_![self.link, setPreferredFrameRateRange: range];
+        }
+    }
 }
 
 /// The display `window` is on, if it is on one.
@@ -1200,6 +1314,7 @@ impl FramePacer {
                 display_link,
                 frame_signal,
                 last: 0,
+                last_output: None,
             };
 
             if CVDisplayLinkStart(display_link) != 0 {
@@ -1210,15 +1325,18 @@ impl FramePacer {
         }
     }
 
-    fn set_display(&self, display_id: u32) {
+    fn set_display(&mut self, display_id: u32) {
+        self.last_output = None;
         unsafe {
             let _ = CVDisplayLinkSetCurrentCGDisplay(self.display_link, display_id);
         }
     }
 
     /// Waits until `interval` refreshes have passed since the last wait
-    /// returned, or for `timeout` per refresh if the link stalls.
-    fn wait_next_frame(&mut self, interval: u32, timeout: Duration) {
+    /// returned, or for `timeout` per refresh if the link stalls. Returns
+    /// the display time since the refresh the last wait returned at; see
+    /// `display_delta`.
+    fn wait_next_frame(&mut self, interval: u32, timeout: Duration) -> Option<f64> {
         let target = self.last + u64::from(interval);
         let mut refreshes = self.frame_signal.refreshes.lock().unwrap();
         if refreshes.count < target {
@@ -1233,6 +1351,10 @@ impl FramePacer {
                 .0;
         }
         self.last = refreshes.count;
+        let output = refreshes.output;
+        let delta = crate::native::display_delta(self.last_output, output);
+        self.last_output = Some(output);
+        delta
     }
 
     fn refresh_rate(&self) -> Option<f64> {
@@ -1341,6 +1463,18 @@ unsafe fn perform_redraw(
         display.event_handler = Some(f());
     }
 
+    // A frame drawn while AppKit tracks an event runs outside the paced
+    // loop: wall time covers it, and the loop's next frame starts afresh.
+    if in_draw_rect {
+        native_display().lock().unwrap().display_frame_time = None;
+        if let Some(frame_pacer) = display.frame_pacer.as_mut() {
+            frame_pacer.last_output = None;
+        }
+        if let Some(link_pacer) = display.link_pacer.as_mut() {
+            link_pacer.last_target = None;
+        }
+    }
+
     let mut updated = false;
 
     if let Some(event_handler) = display.context() {
@@ -1425,6 +1559,7 @@ where
         last_paint_start_time: Instant::now(),
         blocking_event_loop: conf.platform.blocking_event_loop,
         frame_pacer: None,
+        link_pacer: None,
         frame_interval: 1,
     };
 
@@ -1551,25 +1686,64 @@ where
     let distant_future: ObjcId = msg_send![class!(NSDate), distantFuture];
     let distant_past: ObjcId = msg_send![class!(NSDate), distantPast];
     display.follow_display();
+    // A blocking loop waits for events alone; a link would wake it on every
+    // refresh.
+    if !conf.platform.blocking_event_loop {
+        display.link_pacer = LinkPacer::new(display.view);
+    }
     let mut next_pacer_attempt = Instant::now() + PACER_RETRY;
     let mut done = false;
     while !(done || crate::native_display().lock().unwrap().quit_ordered) {
 
-        // Wait at the top for just in time rendering
-        match display.frame_pacer.as_mut() {
-            Some(frame_pacer) => {
-                frame_pacer.wait_next_frame(display.frame_interval, Duration::from_millis(50))
-            }
-            None if Instant::now() >= next_pacer_attempt => {
-                display.follow_display();
-                next_pacer_attempt = Instant::now() + PACER_RETRY;
-            }
-            None => {}
-        }
-
+        // Before the wait, so a new frame interval paces the wait it asks for.
         while let Ok(request) = display.native_requests.try_recv() {
             display.process_request(request);
         }
+
+        // Wait at the top for just in time rendering
+        let hz = display.frame_pacer.as_ref().and_then(FramePacer::refresh_rate);
+        let display_frame_time = if let (Some(link), Some(hz)) = (display.link_pacer.as_mut(), hz) {
+            link.pin(hz);
+            let wanted = link.last_fire + u64::from(display.frame_interval.max(1));
+            let deadline = Instant::now() + Duration::from_millis(50) * display.frame_interval.max(1);
+            while LINK_FIRES.load(Ordering::Acquire) < wanted && Instant::now() < deadline {
+                // Dequeued events are autoreleased, and arrive once a refresh.
+                objc::rc::autoreleasepool(|| {
+                    let until: ObjcId = msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.05f64];
+                    let event: ObjcId = msg_send![ns_app, nextEventMatchingMask: NSEventMask::NSAnyEventMask untilDate: until inMode:NSDefaultRunLoopMode dequeue:YES];
+                    if event.is_null() {
+                        return;
+                    }
+                    let kind: u64 = msg_send![event, type];
+                    if kind == NSEventType::NSApplicationDefined as u64 {
+                        let data: i64 = msg_send![event, data1];
+                        if data == LINK_WAKE {
+                            return;
+                        }
+                    }
+                    display.generate_swallowed_key_events(event);
+                    let () = msg_send![ns_app, sendEvent: event];
+                });
+            }
+            let target = f64::from_bits(LINK_TARGET.load(Ordering::Relaxed));
+            let link = display.link_pacer.as_mut().unwrap();
+            link.last_fire = LINK_FIRES.load(Ordering::Acquire);
+            let delta = crate::native::display_delta(link.last_target, target);
+            link.last_target = Some(target);
+            delta
+        } else {
+            match display.frame_pacer.as_mut() {
+                Some(frame_pacer) => {
+                    frame_pacer.wait_next_frame(display.frame_interval, Duration::from_millis(50))
+                }
+                None if Instant::now() >= next_pacer_attempt => {
+                    display.follow_display();
+                    next_pacer_attempt = Instant::now() + PACER_RETRY;
+                    None
+                }
+                None => None,
+            }
+        };
 
         {
             let mut d = native_display().lock().unwrap();
@@ -1577,6 +1751,24 @@ where
                 .frame_pacer
                 .as_ref()
                 .and_then(FramePacer::refresh_rate);
+            d.display_frame_time = display_frame_time;
+            // In fullscreen the window's frames go straight to the display,
+            // which, given frames as fast as they come, was seen to settle for
+            // seconds into showing every other one twice. Presenting each at
+            // the time its link fire aims for keeps them a refresh apart.
+            // Through the compositor, in a window, the same targets made the
+            // frame rate worse, so a window presents as frames are ready.
+            let style: u64 = msg_send![display.window, styleMask];
+            let fullscreen = style & NSWindowStyleMask::NSFullScreenWindowMask as u64 != 0;
+            d.present_at = display
+                .link_pacer
+                .as_ref()
+                .filter(|_| fullscreen)
+                .and_then(|link| link.last_target);
+            d.present_min_duration = match (display.frame_interval, d.refresh_rate) {
+                (interval, Some(hz)) if interval > 1 => Some(f64::from(interval) / hz),
+                _ => None,
+            };
             if d.quit_requested || d.quit_ordered {
                 done = true;
             }
