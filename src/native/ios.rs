@@ -193,7 +193,7 @@ impl IosDisplay {
     /// from the last drawn frame's target refresh to this one's.
     fn time_frame(&mut self, link: ObjcId) {
         let target: f64 = unsafe { msg_send![link, targetTimestamp] };
-        native_display().lock().unwrap().display_frame_time =
+        display_guard().display_frame_time =
             crate::native::display_delta(self.last_target, target);
         self.last_target = Some(target);
     }
@@ -207,7 +207,7 @@ impl IosDisplay {
         let max_fps: isize = unsafe { msg_send![screen, maximumFramesPerSecond] };
         if max_fps != self.max_fps {
             self.max_fps = max_fps;
-            native_display().lock().unwrap().refresh_rate = (max_fps > 0).then_some(max_fps as f64);
+            display_guard().refresh_rate = (max_fps > 0).then_some(max_fps as f64);
         } else if !relinked {
             return;
         }
@@ -353,7 +353,7 @@ fn dispatch_message(payload: &mut IosDisplay, msg: Message) {
         Message::Pause => {
             // Keys released while the app is away send no release.
             payload.held = None;
-            let mut state = payload.state.lock().unwrap();
+            let mut state = unpoisoned(&payload.state);
             if state.paused || state.pausing {
                 return;
             }
@@ -364,7 +364,7 @@ fn dispatch_message(payload: &mut IosDisplay, msg: Message) {
             }
         }
         Message::Resume => {
-            let mut state = payload.state.lock().unwrap();
+            let mut state = unpoisoned(&payload.state);
             let away = state.paused || state.pausing;
             state.paused = false;
             state.pausing = false;
@@ -376,7 +376,7 @@ fn dispatch_message(payload: &mut IosDisplay, msg: Message) {
             }
         }
         Message::Destroy => {
-            payload.state.lock().unwrap().quit = true;
+            unpoisoned(&payload.state).quit = true;
         }
         Message::Touch {
             phase,
@@ -397,7 +397,7 @@ fn dispatch_message(payload: &mut IosDisplay, msg: Message) {
         }
         Message::KeyDown { keycode } => {
             let keymods = {
-                let mut state = payload.state.lock().unwrap();
+                let mut state = unpoisoned(&payload.state);
                 match keycode {
                     KeyCode::LeftShift | KeyCode::RightShift => state.keymods.shift = true,
                     KeyCode::LeftControl | KeyCode::RightControl => state.keymods.ctrl = true,
@@ -413,7 +413,7 @@ fn dispatch_message(payload: &mut IosDisplay, msg: Message) {
         }
         Message::KeyUp { keycode } => {
             let keymods = {
-                let mut state = payload.state.lock().unwrap();
+                let mut state = unpoisoned(&payload.state);
                 match keycode {
                     KeyCode::LeftShift | KeyCode::RightShift => state.keymods.shift = false,
                     KeyCode::LeftControl | KeyCode::RightControl => state.keymods.ctrl = false,
@@ -460,7 +460,7 @@ fn dispatch_message(payload: &mut IosDisplay, msg: Message) {
         } => {
             // UIKit's flags stay set while the other key of a modifier pair
             // is held, which the soft keyboard's toggling above can't know.
-            payload.state.lock().unwrap().keymods = keymods;
+            unpoisoned(&payload.state).keymods = keymods;
             let character = character.and_then(char::from_u32);
             if !repeats(keycode) {
                 payload.held = None;
@@ -715,7 +715,7 @@ fn keycode_from_hid_usage(usage: isize) -> Option<KeyCode> {
 /// Converts a point in `view`'s coordinates to the pixels that touch
 /// and mouse events report.
 unsafe fn view_point_to_pixels(view: &Object, point: NSPoint) -> (f32, f32) {
-    let scale: f64 = if native_display().lock().unwrap().high_dpi {
+    let scale: f64 = if display_guard().high_dpi {
         let main_screen: ObjcId = msg_send![class!(UIScreen), mainScreen];
         msg_send![main_screen, scale]
     } else {
@@ -755,11 +755,30 @@ unsafe fn add_pointer_gesture_recognizers(view: ObjcId) {
     msg_send_![view, addGestureRecognizer: scroll];
 }
 
+/// Hands `message` to the frame loop. Called from Objective-C, where a panic
+/// aborts the app, so a message with nowhere to go is dropped: the loop reads
+/// the drawable's size again on its next frame anyway.
 fn send_message(message: Message) {
     MESSAGES_TX.with(|tx| {
-        let mut tx = tx.borrow_mut();
-        tx.as_mut().unwrap().send(message).unwrap();
+        if let Some(tx) = tx.borrow_mut().as_mut() {
+            let _ = tx.send(message);
+        }
     })
+}
+
+/// The display state, even after a panic on another thread left its lock
+/// poisoned; see [`unpoisoned`].
+fn display_guard() -> std::sync::MutexGuard<'static, crate::native::NativeDisplayData> {
+    unpoisoned(native_display())
+}
+
+/// Locks `mutex` even after a panic on another thread poisoned it. The
+/// callbacks here run under Objective-C, where unwrapping that error would
+/// abort the app over plain values that are still usable.
+fn unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub fn define_glk_or_mtk_view(superclass: &Class) -> *const Class {
@@ -1084,7 +1103,7 @@ fn process_events(payload: &mut IosDisplay) -> bool {
             }
             #[cfg(target_os = "tvos")]
             crate::native::Request::SetKeyboardText(text) => payload.set_keyboard_text(&text),
-            request => payload.state.lock().unwrap().process_request(request),
+            request => unpoisoned(&payload.state).process_request(request),
         }
     }
     while let Ok(msg) = payload.messages_rx.try_recv() {
@@ -1092,7 +1111,7 @@ fn process_events(payload: &mut IosDisplay) -> bool {
     }
     payload.repeat_held_key();
 
-    let state = payload.state.lock().unwrap();
+    let state = unpoisoned(&payload.state);
     !state.paused && (state.pausing || !payload.blocking_event_loop || state.update_requested)
 }
 
@@ -1106,14 +1125,14 @@ fn draw_frame(payload: &mut IosDisplay) {
     let dpi_scale = content_scale_factor as f32;
 
     let needs_update = {
-        let d = native_display().lock().unwrap();
+        let d = display_guard();
         d.screen_width != screen_width
             || d.screen_height != screen_height
             || d.dpi_scale != dpi_scale
     };
     if needs_update {
         {
-            let mut d = native_display().lock().unwrap();
+            let mut d = display_guard();
             d.screen_width = screen_width;
             d.screen_height = screen_height;
             d.dpi_scale = dpi_scale;
@@ -1127,10 +1146,10 @@ fn draw_frame(payload: &mut IosDisplay) {
     if let Some(ref mut event_handler) = payload.event_handler {
         event_handler.update();
         event_handler.draw();
-        let mut s = payload.state.lock().unwrap();
+        let mut s = unpoisoned(&payload.state);
         s.update_requested = false;
     }
-    let mut s = payload.state.lock().unwrap();
+    let mut s = unpoisoned(&payload.state);
     if s.pausing {
         s.pausing = false;
         s.paused = true;
@@ -1207,7 +1226,7 @@ pub fn define_glk_or_mtk_view_dlg(superclass: &Class) -> *const Class {
         let width = size.width as i32;
         let height = size.height as i32;
         let changed = {
-            let mut display = native_display().lock().unwrap();
+            let mut display = display_guard();
             let changed =
                 display.screen_width != width || display.screen_height != height;
             if changed {
