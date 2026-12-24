@@ -1028,7 +1028,7 @@ unsafe fn create_metal_view(_: &mut MacosDisplay, sample_count: i32, _: bool) ->
     // No depth buffer, as on iOS: every pipeline takes the view's depth
     // format, and render targets have none, so a depth buffer here would
     // fail every offscreen pass.
-    let () = msg_send![view, setSampleCount: sample_count];
+    let () = msg_send![view, setSampleCount: sample_count as u64];
     // Lets the screen be read back, as `screen_read_pixels` does.
     let () = msg_send![view, setFramebufferOnly: NO];
     let () = msg_send![view, setPaused: true];
