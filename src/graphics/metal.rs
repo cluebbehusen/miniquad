@@ -3,6 +3,7 @@
 use crate::native::apple::{
     apple_util::{self, msg_send_},
     frameworks::*,
+    metal_calls,
 };
 
 use super::*;
@@ -317,6 +318,9 @@ pub struct MetalContext {
     pipelines: Vec<PipelineInternal>,
     textures: Textures,
     passes: Vec<RenderPassInternal>,
+    /// Textures to release once this frame is committed, since draws queued
+    /// before the deletion have yet to bind them.
+    deleted_textures: Vec<TextureId>,
     command_queue: ObjcId,
     command_buffer: Option<ObjcId>,
     render_encoder: Option<ObjcId>,
@@ -347,11 +351,44 @@ pub struct MetalContext {
     uniform_buffers: Vec<ObjcId>,
     /// One per frame in flight, like `uniform_buffers`.
     staging: Vec<Staging>,
+    /// The view had no drawable for this frame, so its screen passes draw to
+    /// `stand_in` and it presents nothing.
+    screen_missing: bool,
+    /// A render pass on a one-pixel texture.
+    stand_in: ObjcId,
     // cached index_buffer from apply_bindings
     index_buffer: Option<ObjcId>,
     // cached pipeline from apply_pipeline
     current_pipeline: Option<Pipeline>,
     current_ub_offset: u64,
+}
+
+/// A render pass on one pixel, for a frame whose view has no drawable. Every
+/// pipeline fits it, since it takes its format and sample count from the view
+/// as they do. It is made at startup, because a drawable can be missing for
+/// want of memory.
+unsafe fn new_stand_in(device: ObjcId, view: ObjcId) -> ObjcId {
+    let format: MTLPixelFormat = msg_send![view, colorPixelFormat];
+    let samples: u64 = msg_send![view, sampleCount];
+    let texture = msg_send_![class!(MTLTextureDescriptor), new];
+    msg_send_![texture, setPixelFormat: format];
+    msg_send_![texture, setWidth: 1u64];
+    msg_send_![texture, setHeight: 1u64];
+    msg_send_![texture, setUsage: MTLTextureUsage::RenderTarget as u64];
+    msg_send_![texture, setStorageMode: MTLStorageMode::Private];
+    if samples > 1 {
+        msg_send_![texture, setTextureType: MTLTextureType::D2Multisample];
+        msg_send_![texture, setSampleCount: samples];
+    }
+    let target = msg_send_![device, newTextureWithDescriptor: texture];
+    assert!(!target.is_null(), "Metal made no one-pixel texture");
+    msg_send_![texture, release];
+    let pass = msg_send_![class!(MTLRenderPassDescriptor), new];
+    let attachment = msg_send_![msg_send_![pass, colorAttachments], objectAtIndexedSubscript: 0u64];
+    // The pass keeps the texture.
+    msg_send_![attachment, setTexture: target];
+    msg_send_![target, release];
+    pass
 }
 
 impl Default for MetalContext {
@@ -446,6 +483,9 @@ impl MetalContext {
                 pipelines: vec![],
                 textures: Textures(Vec::new()),
                 passes: vec![],
+                deleted_textures: vec![],
+                screen_missing: false,
+                stand_in: new_stand_in(device, view),
                 index_buffer: None,
                 current_pipeline: None,
                 uniform_buffers,
@@ -525,6 +565,21 @@ impl MetalContext {
         }
     }
 
+    /// The render pass that draws to the screen, or its stand-in once the view
+    /// has no drawable to give. The rest of the frame then runs as usual, so
+    /// its texture updates and offscreen passes still happen. The view isn't
+    /// asked again that frame, since each try can wait a second.
+    unsafe fn screen_pass(&mut self) -> ObjcId {
+        if !self.screen_missing {
+            let descriptor = msg_send_![self.view, currentRenderPassDescriptor];
+            if !descriptor.is_null() {
+                return descriptor;
+            }
+            self.screen_missing = true;
+        }
+        self.stand_in
+    }
+
     /// Opens a render encoder for `pass` on the frame's command buffer.
     fn encode_pass(&mut self, pass: Option<RenderPass>, load: Load) {
         unsafe {
@@ -540,11 +595,10 @@ impl MetalContext {
                     // both transition to the new size one frame before
                     // `currentDrawable`'s texture is recreated; reading
                     // the attachment directly avoids the gap.
-                    let descriptor: ObjcId =
-                        msg_send_![self.view, currentRenderPassDescriptor];
+                    let descriptor = self.screen_pass();
                     let color_attachments: ObjcId = msg_send_![descriptor, colorAttachments];
                     let attachment: ObjcId =
-                        msg_send_![color_attachments, objectAtIndexedSubscript: 0];
+                        msg_send_![color_attachments, objectAtIndexedSubscript: 0u64];
                     let texture: ObjcId = msg_send_![attachment, texture];
                     let width: u64 = msg_send![texture, width];
                     let height: u64 = msg_send![texture, height];
@@ -573,7 +627,7 @@ impl MetalContext {
             self.current_pass_height = height_px;
 
             let color_attachments = msg_send_![descriptor, colorAttachments];
-            let color_attachment = msg_send_![color_attachments, objectAtIndexedSubscript: 0];
+            let color_attachment = msg_send_![color_attachments, objectAtIndexedSubscript: 0u64];
 
             // If the attachment has a resolve texture, use
             // `StoreAndMultisampleResolve` (not just
@@ -602,10 +656,8 @@ impl MetalContext {
                 }
             }
 
-            let render_encoder = msg_send_![
-                self.command_buffer.unwrap(),
-                renderCommandEncoderWithDescriptor: descriptor
-            ];
+            let render_encoder =
+                metal_calls::open_pass(self.command_buffer.unwrap(), descriptor);
 
             // render_encoder.set_viewport(MTLViewport {
             //     originX: 0.0,
@@ -626,6 +678,22 @@ impl MetalContext {
         }
     }
 
+    /// Releases the textures deleted during the frame just committed, whose
+    /// command buffer keeps those it still needs.
+    fn release_deleted_textures(&mut self) {
+        for texture in std::mem::take(&mut self.deleted_textures) {
+            let texture = self.textures.get_mut(texture);
+            unsafe {
+                msg_send_![texture.texture, release];
+                msg_send_![texture.sampler, release];
+                msg_send_![texture.sampler_descriptor, release];
+            }
+            texture.texture = nil;
+            texture.sampler = nil;
+            texture.sampler_descriptor = nil;
+        }
+    }
+
     /// Opens the encoder of a pass begun with nothing encoded yet.
     fn open_encoder(&mut self) {
         if let Some((pass, load)) = self.unopened.take() {
@@ -640,7 +708,7 @@ impl MetalContext {
         // A pass that only cleared still has to clear.
         self.open_encoder();
         if let Some(render_encoder) = self.render_encoder.take() {
-            unsafe { msg_send_!(render_encoder, endEncoding) };
+            unsafe { metal_calls::end_encoding(render_encoder) };
         }
         self.current_pass_target = None;
         self.pending_end_encoder = false;
@@ -665,7 +733,8 @@ impl RenderingBackend for MetalContext {
     }
     // Deleted entries stay in their tables but hold no freed pointer, so a
     // deleted handle used later cannot message a deallocated object: a
-    // buffer refuses with a panic, and a texture's messages go to nil.
+    // buffer refuses with a panic, and a texture's messages go to nil from
+    // the next frame on.
     fn delete_buffer(&mut self, buffer: BufferId) {
         let buffer = &mut self.buffers[buffer.0];
         unsafe {
@@ -676,20 +745,17 @@ impl RenderingBackend for MetalContext {
         buffer.bound.clear();
     }
     fn delete_texture(&mut self, texture: TextureId) {
-        let texture = self.textures.get_mut(texture);
-        unsafe {
-            msg_send_![texture.texture, release];
-            msg_send_![texture.sampler, release];
-            msg_send_![texture.sampler_descriptor, release];
-        }
-        texture.texture = nil;
-        texture.sampler = nil;
-        texture.sampler_descriptor = nil;
+        self.deleted_textures.push(texture);
     }
     fn apply_viewport(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {}
     fn apply_scissor_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
         self.open_encoder();
         assert!(self.render_encoder.is_some());
+
+        if self.screen_missing && self.current_pass_target == Some(None) {
+            // The stand-in is one pixel, which a clip could leave empty.
+            return;
+        }
 
         // Flip against the active pass height, not the screen —
         // they diverge for off-screen targets at high DPI. Then
@@ -833,8 +899,8 @@ impl RenderingBackend for MetalContext {
                        destinationOffset: 0u64
                        destinationBytesPerRow: bytes_per_row as u64
                        destinationBytesPerImage: len as u64];
-            msg_send_![encoder, endEncoding];
-            msg_send_![command_buffer, commit];
+            metal_calls::end_encoding(encoder);
+            metal_calls::commit(command_buffer);
             msg_send_![command_buffer, waitUntilCompleted];
             // `commit_frame` presents with whatever command buffer is
             // current, so the rest of the frame needs a fresh one.
@@ -851,6 +917,9 @@ impl RenderingBackend for MetalContext {
         }
     }
     fn screen_read_pixels(&mut self, x: u32, y: u32, width: u32, height: u32) -> Option<Vec<u8>> {
+        if self.screen_missing {
+            return None;
+        }
         unsafe {
             let framebuffer_only: BOOL = msg_send![self.view, framebufferOnly];
             if framebuffer_only != NO {
@@ -896,8 +965,8 @@ impl RenderingBackend for MetalContext {
                        destinationOffset: 0u64
                        destinationBytesPerRow: bytes_per_row as u64
                        destinationBytesPerImage: len as u64];
-            msg_send_![encoder, endEncoding];
-            msg_send_![command_buffer, commit];
+            metal_calls::end_encoding(encoder);
+            metal_calls::commit(command_buffer);
             msg_send_![command_buffer, waitUntilCompleted];
             // `commit_frame` presents with whatever command buffer is
             // current, so the rest of the frame needs a fresh one.
@@ -939,7 +1008,7 @@ impl RenderingBackend for MetalContext {
             let command_buffer = self.command_buffer.unwrap();
             let encoder = msg_send_![command_buffer, blitCommandEncoder];
             msg_send_![encoder, generateMipmapsForTexture: texture.texture];
-            msg_send_![encoder, endEncoding];
+            metal_calls::end_encoding(encoder);
         }
         self.textures.get_mut(id).bound = self.frame;
     }
@@ -1323,7 +1392,7 @@ impl RenderingBackend for MetalContext {
                                   slice: n
                                   withBytes:bytes.as_ptr()
                                   bytesPerRow:(params.width * 4) as u64
-                                  bytesPerImage:0
+                                  bytesPerImage:0u64
                             ];
                         }
                     }
@@ -1386,7 +1455,7 @@ impl RenderingBackend for MetalContext {
                            destinationSlice: 0u64
                            destinationLevel: 0u64
                            destinationOrigin: region.origin];
-                msg_send_![encoder, endEncoding];
+                metal_calls::end_encoding(encoder);
                 if owned {
                     // The command buffer keeps it until the copy runs.
                     msg_send_![staging, release];
@@ -1403,7 +1472,7 @@ impl RenderingBackend for MetalContext {
         }
         unsafe {
             msg_send_![raw_texture, replaceRegion:region
-                       mipmapLevel:0
+                       mipmapLevel:0u64
                        withBytes:bytes.as_ptr()
                        bytesPerRow:bytes_per_row];
         }
@@ -1545,11 +1614,7 @@ impl RenderingBackend for MetalContext {
             msg_send_![descriptor, setSampleCount: view_sample_count];
 
             let mut error: ObjcId = nil;
-            let pipeline_state: ObjcId = msg_send![
-                self.device,
-                newRenderPipelineStateWithDescriptor: descriptor
-                error: &mut error
-            ];
+            let pipeline_state = metal_calls::new_pipeline(self.device, descriptor, &mut error);
             if pipeline_state.is_null() {
                 let description: ObjcId = msg_send![error, localizedDescription];
                 let string = apple_util::nsstring_to_string(description);
@@ -1616,8 +1681,11 @@ impl RenderingBackend for MetalContext {
             self.current_pipeline = Some(*pipeline);
             let pipeline = &self.pipelines[pipeline.0];
 
-            msg_send_![render_encoder, setRenderPipelineState: pipeline.pipeline_state];
-            msg_send_![render_encoder, setDepthStencilState:pipeline.depth_stencil_state];
+            metal_calls::set_pipeline(
+                render_encoder,
+                pipeline.pipeline_state,
+                pipeline.depth_stencil_state,
+            );
             // render_encoder.set_front_facing_winding(pipeline.params.front_face_order.into());
             // render_encoder.set_cull_mode(pipeline.params.cull_face.into());
         }
@@ -1640,10 +1708,7 @@ impl RenderingBackend for MetalContext {
             for (index, vertex_buffer) in vertex_buffers.iter().enumerate() {
                 let buffer = &mut self.buffers[vertex_buffer.0];
                 assert!(!buffer.raw.is_empty(), "apply_bindings with a deleted buffer");
-                let () = msg_send![render_encoder,
-                                   setVertexBuffer:buffer.raw[buffer.value]
-                                   offset:0
-                                   atIndex:(index + 1) as u64];
+                metal_calls::bind_vertices(render_encoder, buffer.raw[buffer.value], index + 1);
                 buffer.bound[buffer.value] = self.frame;
             }
             let index_buffer = &mut self.buffers[index_buffer.0];
@@ -1659,12 +1724,7 @@ impl RenderingBackend for MetalContext {
                     let Texture {
                         sampler, texture, ..
                     } = *entry;
-                    msg_send_![render_encoder, setFragmentSamplerState:sampler
-                               atIndex:n
-                    ];
-                    msg_send_![render_encoder, setFragmentTexture:texture
-                               atIndex:n
-                    ];
+                    metal_calls::bind_texture(render_encoder, texture, sampler, n);
                 }
             }
         }
@@ -1699,14 +1759,7 @@ impl RenderingBackend for MetalContext {
             #[cfg(target_os = "macos")]
             msg_send_![buffer, didModifyRange:NSRange::new(self.current_ub_offset, size as u64)];
 
-            msg_send_![render_encoder,
-                       setVertexBuffer:buffer
-                       offset:self.current_ub_offset
-                       atIndex:0];
-            msg_send_![render_encoder,
-                       setFragmentBuffer:buffer
-                       offset:self.current_ub_offset
-                       atIndex:0];
+            metal_calls::bind_uniforms(render_encoder, buffer, self.current_ub_offset as usize);
         }
         self.current_ub_offset = roundup_ub_buffer(self.current_ub_offset + size as u64);
     }
@@ -1772,15 +1825,12 @@ impl RenderingBackend for MetalContext {
 
         assert!(base_element == 0); // TODO: figure indexBufferOffset/baseVertex
         unsafe {
-            msg_send_![render_encoder, drawIndexedPrimitives:MTLPrimitiveType::Triangle
-                       indexCount:num_elements as u64
-                       indexType:MTLIndexType::UInt16
-                       indexBuffer:index_buffer
-                       indexBufferOffset:0
-                       instanceCount:num_instances as u64
-                       baseVertex:0
-                       baseInstance:0
-            ];
+            metal_calls::draw(
+                render_encoder,
+                index_buffer,
+                num_elements as usize,
+                num_instances as usize,
+            );
         }
     }
 
@@ -1799,31 +1849,37 @@ impl RenderingBackend for MetalContext {
         }
         unsafe {
             assert!(!self.command_queue.is_null());
-            let drawable: ObjcId = msg_send!(self.view, currentDrawable);
+            let drawable = if self.screen_missing {
+                nil
+            } else {
+                msg_send_![self.view, currentDrawable]
+            };
             //msg_send_![drawable, retain];
             let command_buffer = self.command_buffer.unwrap();
-            // A frame with a target time is shown at it. Otherwise a frame
-            // paced to every `n`th refresh holds for all `n`, so a late one
-            // doesn't leave its neighbours on screen unevenly.
-            #[cfg(target_os = "macos")]
-            let (at, hold) = {
-                let d = crate::native_display().lock().unwrap();
-                (d.present_at, d.present_min_duration)
-            };
-            #[cfg(not(target_os = "macos"))]
-            let (at, hold): (Option<f64>, Option<f64>) = (None, None);
-            match (at, hold) {
-                (Some(time), _) => {
-                    msg_send_![command_buffer, presentDrawable: drawable atTime: time];
-                }
-                (None, Some(duration)) => {
-                    msg_send_![command_buffer, presentDrawable: drawable afterMinimumDuration: duration];
-                }
-                (None, None) => {
-                    msg_send_![command_buffer, presentDrawable: drawable];
+            if !drawable.is_null() {
+                #[cfg(not(target_os = "macos"))]
+                metal_calls::present(command_buffer, drawable);
+                // A frame with a target time is shown at it. Otherwise a frame
+                // paced to every `n`th refresh holds for all `n`, so a late one
+                // doesn't leave its neighbours on screen unevenly.
+                #[cfg(target_os = "macos")]
+                {
+                    let (at, hold) = {
+                        let d = crate::native_display().lock().unwrap();
+                        (d.present_at, d.present_min_duration)
+                    };
+                    match (at, hold) {
+                        (Some(time), _) => {
+                            metal_calls::present_at(command_buffer, drawable, time);
+                        }
+                        (None, Some(duration)) => {
+                            metal_calls::present_after(command_buffer, drawable, duration);
+                        }
+                        (None, None) => metal_calls::present(command_buffer, drawable),
+                    }
                 }
             }
-            msg_send_![command_buffer, commit];
+            metal_calls::commit(command_buffer);
             msg_send_![command_buffer, retain];
             self.in_flight.push_back((self.frame, command_buffer));
             // The next frame reuses the oldest frame's uniform buffer, so
@@ -1836,5 +1892,7 @@ impl RenderingBackend for MetalContext {
         self.current_ub_offset = 0;
         self.current_pipeline = None;
         self.command_buffer = None;
+        self.screen_missing = false;
+        self.release_deleted_textures();
     }
 }
